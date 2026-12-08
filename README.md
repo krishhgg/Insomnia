@@ -98,6 +98,13 @@ file and explains how upgrades replace them.
 
 </details>
 
+On macOS 27 with [Thaw](https://github.com/thaw-app/Thaw) using Full hiding,
+macOS may leave the menu bar icon off the bar while Insomnia runs from
+`~/Applications`. See
+[docs/install.md](docs/install.md#menu-bar-managers-on-macos-27-thaw) for the
+two workarounds (moving `Insomnia.app` to `/Applications` or switching Thaw to
+Native hiding) and the recovery-agent and uninstall caveats.
+
 ## Using it
 
 1. **Start.** Click the eye in the menu bar, enter days, hours and minutes,

@@ -226,6 +226,62 @@ the agent, not against a process running as you: that process can edit the
 plist, load its own agent, quit the app and launch a replacement, and run the
 four `pmset` commands itself.
 
+## Menu bar managers on macOS 27 (Thaw)
+
+On macOS 27, when [Thaw](https://github.com/thaw-app/Thaw) uses its default
+Full hiding method, macOS (`MenuBarAgent`) can refuse to place the status item
+of an app running outside `/Applications`, including the default
+`~/Applications/Insomnia.app` install, even when the item is in Thaw's visible
+section. Quitting Thaw makes the icon appear again. Thaw documents this under
+[Apps running outside `/Applications`](https://github.com/thaw-app/Thaw/blob/HEAD/FREQUENT_ISSUES.md#apps-running-outside-applications).
+
+Two workarounds avoid it:
+
+- **Switch Thaw to Native hiding.** Insomnia stays at
+  `~/Applications/Insomnia.app`, so upgrades and `uninstall.sh` work unchanged.
+- **Move `Insomnia.app` to `/Applications`.** Quit Insomnia first, move the
+  bundle, and launch it from `/Applications`:
+
+  ```bash
+  mv "$HOME/Applications/Insomnia.app" /Applications/Insomnia.app
+  open /Applications/Insomnia.app
+  ```
+
+  Because `install.sh` and `uninstall.sh` still expect
+  `~/Applications/Insomnia.app`, keep these caveats in mind after moving the
+  bundle:
+
+  - **Recovery agent.** `install.sh` points
+    `~/Library/LaunchAgents/com.insomnia.backstop.plist` at
+    `~/Applications/Insomnia.app`. Starting a session from
+    `/Applications/Insomnia.app` runs `arm()`, which rewrites and reloads that
+    plist to point at `/Applications/Insomnia.app` (the sealed `backstop.sh`
+    already resolves its binary and `Info.plist` from its own bundle). To
+    repoint the periodic agent before starting a session, update the app path
+    in `~/Library/LaunchAgents/com.insomnia.backstop.plist`
+    (`ProgramArguments[0]` for the native agent, or the bundle-path argument
+    for the shell verifier) and reload it with `launchctl bootout` and
+    `launchctl bootstrap`.
+  - **Upgrades.** Rerunning `install.sh` installs the new version back into
+    `~/Applications/Insomnia.app` and repoints the LaunchAgent there, leaving
+    the older copy at `/Applications/Insomnia.app`. After `install.sh`
+    finishes, remove the old `/Applications/Insomnia.app`, move the new bundle
+    from `~/Applications/Insomnia.app` to `/Applications/Insomnia.app`, and
+    relaunch it.
+  - **Uninstall.** `uninstall.sh` only checks and removes
+    `~/Applications/Insomnia.app`. From an unpacked release zip,
+    `./uninstall.sh` stops without removing anything unless the bundle is back
+    at `~/Applications/Insomnia.app`, because it runs the sealed `backstop.sh`
+    from that path. From a source checkout, `./scripts/uninstall.sh` leaves
+    `/Applications/Insomnia.app` behind. Move `/Applications/Insomnia.app` back
+    to `~/Applications/Insomnia.app` before running `uninstall.sh`.
+  - **CLI sessions.** Scripts calling `Insomnia --session` need
+    `/Applications/Insomnia.app/Contents/MacOS/Insomnia` instead of
+    `~/Applications/Insomnia.app/Contents/MacOS/Insomnia`.
+  - **Folder permissions.** Unlike `~/Applications`, `/Applications` is
+    typically group-writable by `admin` (`0775 root:admin`), so another
+    administrator account on the Mac can move or replace a bundle placed there.
+
 ## Upgrades
 
 Settings > General shows the installed version. "Check for updates" there asks
