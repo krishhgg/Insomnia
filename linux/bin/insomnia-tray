@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Eye icon in the top bar that turns insomnia on and off. Open eye = awake, crossed eye = off."""
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+try:
+    gi.require_version("AyatanaAppIndicator3", "0.1")
+    from gi.repository import AyatanaAppIndicator3 as AppInd
+except (ValueError, ImportError):
+    try:
+        gi.require_version("AppIndicator3", "0.1")
+        from gi.repository import AppIndicator3 as AppInd
+    except (ValueError, ImportError):
+        sys.exit("insomnia-tray needs AppIndicator: sudo apt install gir1.2-ayatanaappindicator3-0.1")
+from gi.repository import GLib, Gtk
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+BIN = shutil.which("insomnia") or os.path.join(HERE, "insomnia")
+GRACE = 90  # seconds to let insomnia switch Wi-Fi back before it is killed
+ON, OFF = "view-reveal-symbolic", "view-conceal-symbolic"
+
+proc = None
+ends_at = None
+stop_deadline = None
+
+
+def running():
+    return proc is not None and proc.poll() is None
+
+
+def refresh():
+    global proc, stop_deadline
+    if stop_deadline and running() and time.time() > stop_deadline:
+        os.killpg(proc.pid, signal.SIGKILL)
+    if not running():
+        proc, stop_deadline = None, None
+    on = running() and not stop_deadline
+    ind.set_icon_full(ON if on else OFF, "Insomnia on" if on else "Insomnia off")
+    if stop_deadline:
+        status.set_label("Insomnia: stopping…")
+    elif on:
+        left = max(0, int(ends_at - time.time()))
+        status.set_label(f"Insomnia: on, {left // 3600} h {left % 3600 // 60:02d} m left")
+    else:
+        status.set_label("Insomnia: off")
+    off.set_sensitive(on)
+    return True
+
+
+def stop():
+    global stop_deadline
+    if running() and not stop_deadline:
+        os.killpg(proc.pid, signal.SIGTERM)  # insomnia switches Wi-Fi back, then exits
+        stop_deadline = time.time() + GRACE
+    refresh()
+
+
+def start(hours):
+    global proc, ends_at
+    if running():
+        os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(timeout=GRACE)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+    proc = subprocess.Popen([BIN, f"{hours}h"], start_new_session=True)
+    ends_at = time.time() + hours * 3600
+    refresh()
+
+
+def quit_(*_):
+    stop()
+    if running():
+        try:
+            proc.wait(timeout=GRACE)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+    Gtk.main_quit()
+    return False
+
+
+ind = AppInd.Indicator.new("insomnia", OFF, AppInd.IndicatorCategory.APPLICATION_STATUS)
+ind.set_status(AppInd.IndicatorStatus.ACTIVE)
+menu = Gtk.Menu()
+
+
+def item(label, action):
+    m = Gtk.MenuItem(label=label)
+    m.connect("activate", lambda _: action())
+    menu.append(m)
+    return m
+
+
+status = item("", lambda: None)
+status.set_sensitive(False)
+menu.append(Gtk.SeparatorMenuItem())
+for h in (1, 2, 4, 8, 12):
+    item(f"Keep awake {h} h", lambda h=h: start(h))
+off = item("Turn off", stop)
+menu.append(Gtk.SeparatorMenuItem())
+item("Quit", quit_)
+menu.show_all()
+ind.set_menu(menu)
+refresh()
+GLib.timeout_add_seconds(2, refresh)  # a session also ends on its own (time, battery, heat)
+for s in (signal.SIGINT, signal.SIGTERM):
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, s, quit_)
+Gtk.main()
