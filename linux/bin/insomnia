@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""insomnia: keep a Linux laptop awake for a set time, lid closed too,
+and fall back to a phone hotspot when Wi-Fi goes bad.
+
+  insomnia [DURATION]   e.g. 4, 4h, 90m, 1h30m (default 4h). Ctrl+C ends early.
+  insomnia --check      show what insomnia sees right now; changes nothing
+  insomnia --version
+
+Settings live in ~/.config/insomnia/config.ini (see config.example.ini).
+"""
+import argparse
+import configparser
+import glob
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+VERSION = "0.1.0"
+CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                      "insomnia", "config.ini")
+DEFAULTS = {
+    "hotspot": "",       # NetworkManager connection name of the phone hotspot; empty = no fallback
+    "weak_signal": "30",  # Wi-Fi signal %, below this a check counts as bad
+    "strikes": "3",       # bad checks in a row before switching
+    "interval": "20",     # seconds between checks
+    "min_battery": "15",  # on battery, end the session below this %
+    "max_temp": "90",     # end the session if any sensor passes this many degrees C
+}
+LIMITS = {"weak_signal": (0, 100), "strikes": (1, 100), "interval": (5, 3600),
+          "min_battery": (0, 100), "max_temp": (40, 120)}
+
+
+# ---------- pure rules (unit-tested) ----------
+
+def parse_duration(text):
+    """'4' or '4h' -> hours, '90m', '1h30m', '2.5h'. Returns hours as float."""
+    t = text.strip().lower()
+    if re.fullmatch(r"\d+(\.\d+)?", t):
+        hours = float(t)
+    else:
+        m = re.fullmatch(r"(?:(\d+(?:\.\d+)?)h)?(?:(\d+)m)?", t)
+        if not m or not any(m.groups()):
+            raise ValueError(f"cannot read duration {text!r}; try 4, 4h, 90m or 1h30m")
+        hours = float(m.group(1) or 0) + int(m.group(2) or 0) / 60
+    if not 0 < hours <= 7 * 24:
+        raise ValueError("duration must be more than 0 and at most 7 days")
+    return hours
+
+
+def load_config(path=CONFIG):
+    cp = configparser.ConfigParser()
+    cp.read_dict({"insomnia": DEFAULTS})
+    cp.read(path)
+    s = cp["insomnia"]
+    cfg = {"hotspot": s.get("hotspot", "").strip()}
+    for key, (lo, hi) in LIMITS.items():
+        try:
+            value = s.getint(key)
+        except ValueError:
+            raise ValueError(f"{path}: {key} must be a whole number") from None
+        if not lo <= value <= hi:
+            raise ValueError(f"{path}: {key} must be between {lo} and {hi}")
+        cfg[key] = value
+    return cfg
+
+
+def unescape(field):
+    """nmcli -t escapes ':' and '\\' inside fields."""
+    return re.sub(r"\\(.)", r"\1", field)
+
+
+def split_terse(line, n):
+    """Split one nmcli -t line into n fields, respecting escaped colons."""
+    parts = re.split(r"(?<!\\):", line, maxsplit=n - 1)
+    return [unescape(p) for p in parts] if len(parts) == n else None
+
+
+def next_strikes(strikes, signal_pct, online, on_hotspot, weak):
+    """Count bad checks in a row. On the hotspot only lost internet counts as bad."""
+    if on_hotspot:
+        return 0 if online else strikes + 1
+    return strikes + 1 if signal_pct < weak or not online else 0
+
+
+def decide(strikes, limit, on_hotspot, hotspot_ssid, home_ssid, visible):
+    """What to do after this check: None, 'hotspot', 'home' or 'wait'."""
+    if strikes < limit:
+        return None
+    if not on_hotspot and hotspot_ssid and hotspot_ssid in visible:
+        return "hotspot"
+    if on_hotspot and home_ssid and home_ssid in visible:
+        return "home"
+    return "wait"
+
+
+def battery_low(batteries, minimum):
+    """batteries: [(status, capacity%)]. Low only while discharging."""
+    return any(status == "Discharging" and cap < minimum for status, cap in batteries)
+
+
+def hottest(temps_c):
+    """Highest believable sensor reading, ignoring 0 and garbage values."""
+    real = [t for t in temps_c if 1 <= t < 150]
+    return max(real) if real else None
+
+
+# ---------- system readings ----------
+
+def sh(*cmd, timeout=60):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def wifi_now():
+    """(ssid, signal%) of the connected Wi-Fi, or (None, 0)."""
+    for line in sh("nmcli", "-t", "-f", "ACTIVE,SIGNAL,SSID", "device", "wifi", "list", "--rescan", "no").splitlines():
+        f = split_terse(line, 3)
+        if f and f[0] == "yes":
+            return f[2], int(f[1] or 0)
+    return None, 0
+
+
+def active_wifi_connection():
+    """NetworkManager connection name of the active Wi-Fi (may differ from its SSID)."""
+    for line in sh("nmcli", "-t", "-f", "NAME,TYPE", "connection", "show", "--active").splitlines():
+        f = split_terse(line, 2)
+        if f and f[1] == "802-11-wireless":
+            return f[0]
+    return None
+
+
+def ssid_of(connection):
+    return sh("nmcli", "-g", "802-11-wireless.ssid", "connection", "show", "id", connection) if connection else ""
+
+
+def visible_ssids():
+    sh("nmcli", "device", "wifi", "rescan")
+    time.sleep(5)
+    return {unescape(s) for s in sh("nmcli", "-t", "-f", "SSID", "device", "wifi", "list").splitlines() if s}
+
+
+def online():
+    return sh("nmcli", "networking", "connectivity", "check") == "full"
+
+
+def bring_up(connection):
+    return subprocess.run(["nmcli", "connection", "up", "id", connection],
+                          capture_output=True, text=True, timeout=90).returncode == 0
+
+
+def read_batteries():
+    out = []
+    for b in glob.glob("/sys/class/power_supply/BAT*"):
+        try:
+            with open(b + "/status") as s, open(b + "/capacity") as c:
+                out.append((s.read().strip(), int(c.read())))
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def read_temps():
+    out = []
+    for z in glob.glob("/sys/class/thermal/thermal_zone*/temp"):
+        try:
+            with open(z) as f:
+                out.append(int(f.read()) / 1000)
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+# ---------- session ----------
+
+def log(msg):
+    print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
+
+
+def stop_reason(end, cfg):
+    if time.time() >= end:
+        return "time is up"
+    if battery_low(read_batteries(), cfg["min_battery"]):
+        return f"battery below {cfg['min_battery']}%"
+    hot = hottest(read_temps())
+    if hot is not None and hot >= cfg["max_temp"]:
+        return f"too hot ({hot:.0f} C)"
+    return None
+
+
+def run(hours, cfg):
+    end = time.time() + hours * 3600
+    hotspot = cfg["hotspot"]
+    hotspot_ssid = ssid_of(hotspot) or hotspot
+    strikes, home, home_ssid, reason = 0, None, None, "stopped"
+
+    def bye(*_):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, bye)
+    signal.signal(signal.SIGHUP, bye)
+    log(f"awake for {int(hours)} h {round(hours % 1 * 60)} m; hotspot fallback: {hotspot or 'off'}")
+    try:
+        while True:
+            why = stop_reason(end, cfg)
+            if why:
+                reason = why
+                break
+            if hotspot:
+                ssid, sig = wifi_now()
+                on_hotspot = ssid is not None and ssid == hotspot_ssid
+                is_online = online()
+                strikes = next_strikes(strikes, sig, is_online, on_hotspot, cfg["weak_signal"])
+                if strikes >= cfg["strikes"]:
+                    if not on_hotspot and home is None:
+                        home = active_wifi_connection()
+                        home_ssid = ssid
+                    action = decide(strikes, cfg["strikes"], on_hotspot, hotspot_ssid, home_ssid, visible_ssids())
+                    if action == "hotspot":
+                        log(f"Wi-Fi bad ({ssid or 'none'}, {sig}%, online={is_online}); switching to hotspot")
+                        if not bring_up(hotspot):
+                            log("could not join the hotspot; will retry")
+                    elif action == "home" and home:
+                        log("hotspot has no internet; going back to the previous Wi-Fi")
+                        bring_up(home)
+                    else:
+                        log("connection bad and no better network visible (is the hotspot on?)")
+                    strikes = 0
+            time.sleep(cfg["interval"])
+    except KeyboardInterrupt:
+        reason = "stopped"
+    finally:
+        if home and hotspot and wifi_now()[0] == hotspot_ssid:
+            log(f"switching back to {home} so the phone's data is not used")
+            bring_up(home)
+        log(f"insomnia ended ({reason}); normal sleep is back")
+
+
+def check(cfg, path=CONFIG):
+    ssid, sig = wifi_now()
+    print(f"config:      {path if os.path.exists(path) else 'none (defaults)'}")
+    print(f"hotspot:     {cfg['hotspot'] or 'not set (fallback off)'}")
+    print(f"wifi:        {ssid or 'not connected'} ({sig}%), connection {active_wifi_connection()!r}")
+    print(f"internet:    {'yes' if online() else 'no'}")
+    print(f"batteries:   {read_batteries() or 'none'}")
+    hot = hottest(read_temps())
+    print(f"hottest:     {'n/a' if hot is None else f'{hot:.0f} C'} (limit {cfg['max_temp']} C)")
+    print(f"would stop:  {stop_reason(time.time() + 60, cfg) or 'no'}")
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="insomnia", description=__doc__.split("\n\n")[0])
+    ap.add_argument("duration", nargs="?", default="4h", help="how long to stay awake (default 4h)")
+    ap.add_argument("--check", action="store_true", help="show readings, change nothing")
+    ap.add_argument("--config", default=CONFIG, help=argparse.SUPPRESS)
+    ap.add_argument("--version", action="version", version=f"insomnia {VERSION}")
+    args = ap.parse_args(argv)
+    try:
+        cfg = load_config(args.config)
+        hours = parse_duration(args.duration)
+    except ValueError as e:
+        ap.error(str(e))
+    if args.check:
+        return check(cfg, args.config)
+    if os.environ.get("INSOMNIA_INHIBITED"):
+        return run(hours, cfg)
+    if not shutil.which("systemd-inhibit"):
+        sys.exit("insomnia needs systemd-inhibit (systemd) to hold off sleep")
+    os.environ["INSOMNIA_INHIBITED"] = "1"
+    os.execvp("systemd-inhibit", ["systemd-inhibit", "--what=sleep:idle:handle-lid-switch", "--mode=block",
+                                  "--who=insomnia", "--why=awake session (lid close allowed)",
+                                  sys.executable, os.path.abspath(__file__), *argv])
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
