@@ -2,11 +2,10 @@ import SwiftUI
 
 /// One of the Days / Hours / Minutes fields in the menu bar. Flat rounded
 /// rectangle tinted with the label colour (so it reads on a light or a dark
-/// menu bar), unit name as placeholder, a crisp ring when focused, snappy
+/// menu bar), numeric placeholder, persistent unit, a crisp ring when focused, snappy
 /// bounce on focus and on a rejected key.
 ///
-/// The pill is a fixed slot: its width is the placeholder's at the typed
-/// weight and padding, and the visible text is centred in it. Typing never
+/// Each pill reserves two monospaced digits beside its unit. Typing never
 /// changes the layout, which is what keeps the status item's width still.
 ///
 /// Nothing here blurs or uses a material: every frame of this view is
@@ -28,21 +27,21 @@ struct PillView: View {
     private var ringVisible: Bool { focused && glowVisible }
 
     var body: some View {
-        ZStack {
-            // The slot: the placeholder laid out invisibly at the typed weight
-            // and padding, so no digit, weight or padding change can alter
-            // the pill's width and the menu bar never re-lays out on a key.
-            Text(field.placeholder)
-                .font(.system(size: 12, weight: .semibold, design: .rounded))
-                .padding(.horizontal, 10)
-                .hidden()
-            Text(text ?? field.placeholder)
-                .font(.system(size: 12, weight: isPlaceholder ? .regular : .semibold, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(isPlaceholder ? Color.primary.opacity(0.45) : Color.primary)
-                .contentTransition(.numericText())
-                .animation(Motion.base(reduceMotion: reduceMotion), value: text)
+        HStack(spacing: 3) {
+            ZStack {
+                Text("00").hidden()
+                Text(text ?? "00")
+                    .foregroundStyle(isPlaceholder ? Color.primary.opacity(0.45) : Color.primary)
+                    .contentTransition(.numericText())
+                    .animation(Motion.base(reduceMotion: reduceMotion), value: text)
+            }
+            .font(.system(size: 12, weight: .semibold, design: .rounded))
+            .monospacedDigit()
+            Text(field.unit)
+                .font(.system(size: 10, weight: .medium, design: .rounded))
+                .foregroundStyle(Color.primary.opacity(0.65))
         }
+        .padding(.horizontal, 10)
         .frame(minWidth: 28)
         .frame(height: 19)
         .background(shape.fill(Color.primary.opacity(0.12)))
@@ -60,6 +59,11 @@ struct PillView: View {
         .contentShape(Rectangle())
         .help(field.help)
         .onTapGesture(perform: onTap)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(field.placeholder)
+        .accessibilityValue(text ?? "Empty")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { onTap() }
         .phaseAnimator([CGFloat(1), Motion.bounceScale(reduceMotion: reduceMotion), 1], trigger: focused ? focusBounce : 0) { content, scale in
             content.scaleEffect(scale)
         } animation: { _ in

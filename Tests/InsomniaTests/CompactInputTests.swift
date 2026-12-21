@@ -40,7 +40,9 @@ final class CompactInputTests: XCTestCase {
     func testCompactAndInlinePillsApplyTheSameEditingSequence() {
         _ = NSApplication.shared
         let harness = Harness()
-        let controller = StatusItemController(manager: harness.makeManager(), status: PlaceholderStatus(), showSettings: {})
+        let manager = harness.makeManager()
+        manager.config.defaultFocusField = .hours
+        let controller = StatusItemController(manager: manager, status: PlaceholderStatus(), showSettings: {})
         controller.expand(mode: .start)
         let compact = CompactMenuModel()
         compact.isPresented = true

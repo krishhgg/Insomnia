@@ -118,7 +118,7 @@ struct StatusRootView: View {
             } else if !compact && !minimal && showsCountdown {
                 SessionRunningControls(
                     text: countdownText, isStarting: model.phase == .starting,
-                    showEnd: showsRunningControls, reduceMotion: reduceMotion,
+                    showEnd: showsRunningControls && !manager.config.usesOneClickEnd, reduceMotion: reduceMotion,
                     style: manager.config.countdownStyle,
                     isPressed: buttonIsDown, pointer: pointerLocation,
                     onTapCountdown: onTapCountdown, onHoldEnd: onHoldEnd
@@ -250,10 +250,10 @@ struct StatusRootView: View {
             }
             .onTapGesture(perform: onTapIcon)
             .accessibilityAction { (onActivateIcon ?? onTapIcon)() }
-            .accessibilityLabel("Insomnia")
+            .accessibilityLabel(model.eyeEndsSession(manager) ? "End session" : "Insomnia")
             .accessibilityAddTraits(.isButton)
             .accessibilityValue(eyeAccessibilityValue)
-            .help(compact ? "Open Insomnia" : "Insomnia")
+            .help(model.eyeEndsSession(manager) ? "End session" : (compact ? "Open Insomnia" : "Insomnia"))
     }
 
     /// The time left when the bar shows no countdown beside the eye,

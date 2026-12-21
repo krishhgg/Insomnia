@@ -180,6 +180,7 @@ final class DurationInputTests: XCTestCase {
     }
 
     func testFieldStrings() {
+        XCTAssertEqual(DurationInput.Field.allCases.map(\.unit), ["d", "h", "m"])
         XCTAssertEqual(DurationInput.Field.days.placeholder, "Days")
         XCTAssertEqual(DurationInput.Field.days.help, "Up to 30 days")
         XCTAssertEqual(DurationInput.Field.hours.help, "0\u{2013}23")

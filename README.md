@@ -101,10 +101,16 @@ file and explains how upgrades replace them.
 ## Using it
 
 1. **Start.** Click the eye in the menu bar, enter days, hours and minutes,
-   and press Enter.
-2. **Add time.** Click the eye or the countdown during a session.
+   and press Enter. The pills show `00 d`, `00 h` and `00 m` when empty.
+   New installs focus Days first. Choose **Default field** in Settings >
+   General to change where typing starts.
+2. **Add time.** Click the countdown during a session. By default you can
+   also click the eye.
 3. **End early.** Press and hold the end control next to the countdown, or
    right-click the menu bar item and choose **End session**.
+   In Pills, turn on **End a session by clicking the eye** in Settings >
+   General to replace the hold control with a single click on the eye.
+   This works only while the countdown is visible.
    To show only the eye, turn off "Show the countdown in the menu bar" in
    Settings. The eye opens while a session runs and closes when it ends,
    and the right-click menu also shows the time left.
@@ -128,9 +134,9 @@ file and explains how upgrades replace them.
    General, under the Menu bar picker. Then, in Pills, Compact and Popover,
    a click on the eye with no session running starts the default session
    length. Option-click opens the usual controls to pick another length,
-   and in Popover a right-click or Control-click does too. A click during a
-   session works as it does with the switch off, and never ends the
-   session. If the start is refused, the pills, the panel or the popover
+   and in Popover a right-click or Control-click does too. This switch
+   leaves clicks during a session unchanged. If the start is refused,
+   the pills, the panel or the popover
    opens with the reason. Minimal already adds the default length on every
    click, so Settings greys the switch out there. It is off by default.
 7. **Sounds.** "Play a sound when you start or end a session" in Settings >

@@ -30,8 +30,7 @@ final class UIStatusTests: XCTestCase {
         XCTAssertEqual(session.endsAt.timeIntervalSince(session.startedAt), 4 * 3600)
         XCTAssertFalse(lab.controller.pendingTickArmed)
         XCTAssertFalse(lab.model.slotsPresent)
-        // A click never ends a session: during one it opens the pills to
-        // add time, as with the switch off.
+        // One-click start alone leaves the running eye free to add time.
         lab.controller.iconTapped(modifiers: [])
         XCTAssertEqual(lab.model.phase, .entering(.extend))
         await settleQueuedRequests()
@@ -39,6 +38,82 @@ final class UIStatusTests: XCTestCase {
         lab.controller.collapse(returnFocus: false)
         await lab.manager.end(reason: .user)
         XCTAssertFalse(lab.manager.isActive)
+    }
+
+    @MainActor
+    func testOneClickEndReplacesTheRingAndEndsAConfirmedSession() async {
+        let lab = Lab()
+        defer { lab.tearDown() }
+        await lab.manager.start(duration: 3600)
+        let started = await waitUntil { lab.model.phase == .running }
+        XCTAssertTrue(started)
+        let withRing = lab.widthWithoutSlots(phase: .running)
+        lab.manager.config.oneClickEnd = true
+        XCTAssertLessThan(lab.widthWithoutSlots(phase: .running), withRing)
+        lab.controller.iconTapped(modifiers: [])
+        let ended = await waitUntil { !lab.manager.isActive && lab.model.phase == .idle }
+        XCTAssertTrue(ended)
+        XCTAssertEqual(lab.manager.lastEndReason, .user)
+    }
+
+    @MainActor
+    func testOneClickEndCanRetryAfterTheRecoveryLockIsReleased() async throws {
+        let lab = Lab()
+        defer { lab.tearDown() }
+        lab.manager.config.oneClickEnd = true
+        await lab.manager.start(duration: 3600)
+        let started = await waitUntil { lab.model.phase == .running }
+        XCTAssertTrue(started)
+        let held = try XCTUnwrap(try RecoveryLock(url: lab.h.home.paths.recoveryLock).tryAcquire())
+        lab.controller.iconTapped(modifiers: [])
+        let retryable = await waitUntil { lab.model.endCanBeRetried(lab.manager) }
+        XCTAssertTrue(retryable)
+        XCTAssertTrue(lab.manager.isActive)
+        held.release()
+        lab.controller.iconTapped(modifiers: [])
+        let ended = await waitUntil {
+            !lab.manager.isActive && lab.model.phase == .idle && lab.manager.pendingEnd == nil
+        }
+        XCTAssertTrue(ended)
+    }
+
+    @MainActor
+    func testOneClickEndLeavesTheCountdownForExtensionsAndDiscardsAnOpenDraft() async {
+        let lab = Lab()
+        defer { lab.tearDown() }
+        lab.manager.config.oneClickEnd = true
+        await lab.manager.start(duration: 3600)
+        let started = await waitUntil { lab.model.phase == .running }
+        XCTAssertTrue(started)
+        lab.controller.customExtend()
+        XCTAssertEqual(lab.model.phase, .entering(.extend))
+        XCTAssertEqual(lab.model.focused, .days)
+        lab.model.input.minutes = 15
+        lab.controller.iconTapped(modifiers: [])
+        let ended = await waitUntil { !lab.manager.isActive && lab.model.phase == .idle }
+        XCTAssertTrue(ended)
+        XCTAssertEqual(lab.manager.lastEndReason, .user)
+    }
+
+    @MainActor
+    func testOptionOrHiddenCountdownKeepsTheEyeAvailableForAddingTime() async {
+        let lab = Lab()
+        defer { lab.tearDown() }
+        lab.manager.config.oneClickEnd = true
+        await lab.manager.start(duration: 3600)
+        let started = await waitUntil { lab.model.phase == .running }
+        XCTAssertTrue(started)
+        lab.controller.iconTapped(modifiers: .option)
+        XCTAssertEqual(lab.model.phase, .entering(.extend))
+        lab.controller.collapse(returnFocus: false)
+        let closed = await waitUntil { lab.model.phase == .running }
+        XCTAssertTrue(closed)
+        lab.manager.config.showMenuBarCountdown = false
+        lab.controller.iconTapped(modifiers: [])
+        XCTAssertEqual(lab.model.phase, .entering(.extend))
+        XCTAssertTrue(lab.manager.isActive)
+        lab.controller.collapse(returnFocus: false)
+        await lab.manager.end(reason: .user)
     }
 
     @MainActor

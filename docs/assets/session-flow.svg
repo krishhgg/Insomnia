@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1130" height="170" viewBox="0 0 1130 170" role="img" aria-labelledby="sb-title sb-desc">
   <title id="sb-title">Insomnia session in the menu bar</title>
-  <desc id="sb-desc">Three menu bar snapshots side by side. Set a duration: clicking the closed eye shows three pills labelled Days, Hours and Minutes, with Hours focused. Watch the countdown: the eye opens, showing its pupil, and a live countdown of 3:59:41 ticks beside it, followed by a small x. Hold to end: pressing and holding the x fills a ring around it while the countdown reads 3:59:40.</desc>
+  <desc id="sb-desc">Clicking the closed eye shows three numeric pills for days, hours and minutes with Days focused. The open eye shows a countdown of 3:59:41 beside it, followed by a small x. Pressing and holding the x fills a ring around it while the countdown reads 3:59:40.</desc>
   <style>
     svg { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Helvetica, Arial, sans-serif; }
     .bg { fill: #242628; }
@@ -44,13 +44,13 @@
     <g transform="translate(14 12.7) scale(1.275)">
       <use href="#sb-mark-closed"/>
     </g>
-    <rect class="pill" x="62" y="11" width="80" height="34" rx="12.6"/>
-    <text class="pill-ph" x="102" y="36" font-size="22" text-anchor="middle">Days</text>
-    <rect class="pill" x="154" y="11" width="92" height="34" rx="12.6"/>
-    <rect class="focus" x="155.4" y="12.4" width="89.2" height="31.2" rx="11.2"/>
-    <text class="pill-ph" x="200" y="36" font-size="22" text-anchor="middle">Hours</text>
-    <rect class="pill" x="258" y="11" width="116" height="34" rx="12.6"/>
-    <text class="pill-ph" x="316" y="36" font-size="22" text-anchor="middle">Minutes</text>
+    <rect class="pill" x="62" y="11" width="96" height="34" rx="12.6"/>
+    <rect class="focus" x="63.4" y="12.4" width="93.2" height="31.2" rx="11.2"/>
+    <text class="pill-ph" x="110" y="36" font-size="22" text-anchor="middle">00 <tspan font-size="18">d</tspan></text>
+    <rect class="pill" x="170" y="11" width="96" height="34" rx="12.6"/>
+    <text class="pill-ph" x="218" y="36" font-size="22" text-anchor="middle">00 <tspan font-size="18">h</tspan></text>
+    <rect class="pill" x="278" y="11" width="96" height="34" rx="12.6"/>
+    <text class="pill-ph" x="326" y="36" font-size="22" text-anchor="middle">00 <tspan font-size="18">m</tspan></text>
   </g>
 
   <!-- 2. Watch the countdown: bar 210 x 56 native, 262.5 x 70 drawn, x 545..807.5 -->

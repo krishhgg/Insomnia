@@ -138,12 +138,13 @@ final class PillFeedbackTests: XCTestCase {
         let rig = Rig()
         defer { rig.cleanup() }
 
-        XCTAssertTrue(rig.key("\t", code: 48))
-        XCTAssertEqual(rig.model.focused, .minutes)
-        XCTAssertTrue(rig.key("\t", code: 48, flags: .shift))
-        XCTAssertEqual(rig.model.focused, .hours)
-        XCTAssertTrue(rig.key("", code: 123))
         XCTAssertEqual(rig.model.focused, .days)
+        XCTAssertTrue(rig.key("\t", code: 48))
+        XCTAssertEqual(rig.model.focused, .hours)
+        XCTAssertTrue(rig.key("\t", code: 48, flags: .shift))
+        XCTAssertEqual(rig.model.focused, .days)
+        XCTAssertTrue(rig.key("", code: 123))
+        XCTAssertEqual(rig.model.focused, .minutes)
         XCTAssertEqual(rig.model.focusBounce, 3)
         XCTAssertTrue(rig.model.focusVisible)
         XCTAssertEqual(rig.model.rejectBounce, 0)
