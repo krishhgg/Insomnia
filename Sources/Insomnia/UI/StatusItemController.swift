@@ -826,6 +826,12 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             return
         }
         model.iconBounce += 1
+        if model.eyeEndsSession(manager), modifiers.intersection([.option, .command, .control, .shift]).isEmpty {
+            guard model.endIsEnabled(manager) else { return }
+            if model.phase.isEntering && !model.pillsCollapsing { collapse() }
+            endNow()
+            return
+        }
         switch model.phase {
         case .idle:
             // A default length no session can hold opens the pills, so
@@ -858,8 +864,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     /// (whose click always adds the default length), without Option or
     /// Control, and with no session running, starting or ending. A
     /// Control-click is the menu's (`takesMenuGesture`); if one reaches the
-    /// tap anyway, it starts nothing. Any other click does what it does
-    /// with the switch off; none of them ends a session.
+    /// tap anyway, it starts nothing. One-click end is independent.
     private func clickStartsASession(_ modifiers: NSEvent.ModifierFlags) -> Bool {
         manager.config.oneClickStart && manager.config.menuBarMode != .minimal
             && !modifiers.contains(.option) && !modifiers.contains(.control)

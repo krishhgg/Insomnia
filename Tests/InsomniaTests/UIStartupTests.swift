@@ -354,7 +354,7 @@ final class UIStartupTests: XCTestCase {
     func testThePillsOpenOnTheConfiguredFieldForAStartAndForAnExtend() {
         let rig = Rig()
         defer { rig.h.home.destroy() }
-        XCTAssertEqual(rig.manager.config.defaultFocusField, .hours, "hours unless the user chose another")
+        XCTAssertEqual(rig.manager.config.defaultFocusField, .days)
         for field in DurationInput.Field.allCases {
             rig.manager.config.defaultFocusField = field
             for mode in [MenuBarModel.Mode.start, .extend] {

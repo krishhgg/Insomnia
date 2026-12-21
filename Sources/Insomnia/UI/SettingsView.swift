@@ -303,6 +303,13 @@ struct SettingsView: View {
                 Text("Show the countdown in the menu bar")
                 Text("Off: the eye alone shows a session, open while one runs and closed when none does. Right-click it for the time left and End session; click it to add time.")
             }
+            if manager.config.menuBarMode == .pills {
+                Toggle(isOn: manager.binding(\.oneClickEnd)) {
+                    Text("End a session by clicking the eye")
+                    Text("With the countdown visible, click it to add time and click the eye to end immediately.")
+                }
+                .disabled(!manager.config.showMenuBarCountdown)
+            }
             Toggle("Keep the screen on and unlocked", isOn: manager.binding(\.keepScreenAwake))
                 .onChange(of: manager.config.keepScreenAwake) { manager.syncScreenAwake() }
             Text(Self.keepScreenAwakeNote)

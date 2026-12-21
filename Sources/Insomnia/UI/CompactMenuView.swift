@@ -96,7 +96,8 @@ struct CompactMenuView: View {
     var onContentSizeChange: (CGSize) -> Void = { _ in }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotionEnv
-    @State private var inputWidth: CGFloat = 184
+    /// Keep an error within the shorter numeric row until its first measurement.
+    @State private var inputWidth: CGFloat = 144
 
     private var reduceMotion: Bool { reduceMotionEnv || Motion.reduceMotion }
     private var isStarting: Bool { menuBar.phase == .starting }

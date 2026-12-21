@@ -117,7 +117,9 @@ recovery; newly written journals use `frozenProcesses`.
   timer runs at 1 Hz and stops while the lid is closed or every display
   sleeps. With the countdown style set to end time it shows the clock time
   the session ends at instead (Settings, section 10), and no timer runs.
-- Click the cup/countdown to enter an extension; hold the end control to end.
+- Click the countdown to add time. By default the eye also opens an
+  extension and holding the end control ends the session. In Pills the
+  eye can take over ending the session (section 11).
   Right-click opens the status, browser actions, Settings, and Quit menu.
   With "Start a session with one click" on, a click with no session starts
   the default preset instead (sections 10 and 11).
@@ -1344,7 +1346,8 @@ older build is tightened when the app reads it:
 
 - presets (the choices for the default session length), default preset,
   default field (the pill focused when the pills open: days, hours or
-  minutes; hours by default), countdown (what the menu bar shows during a
+  minutes, initially days for new installs and hours for older config
+  files missing the setting), countdown (what the menu bar shows during a
   session: the time left, or the end time; the time left by default). The
   end time is the clock time in the system's 12 or 24 hour style, with the
   weekday when it is another day and the date a week or more away. No timer
@@ -1363,6 +1366,9 @@ older build is tightened when the app reads it:
   picker, with one line on what a click does with the switch on and off in
   the chosen style. With Minimal chosen the row is greyed out and its line
   says the switch does nothing there (section 11, One-click start).
+- end a session by clicking the eye (`oneClickEnd`), off by default and
+  for a missing key. Only Pills shows the switch. Hiding the countdown
+  disables it and preserves the preference.
 - keep the screen on and unlocked on/off (default off; section 2)
 - play a sound when you start or end a session (`sessionSounds`), default
   off, also for a config.json without the key. Off, Insomnia generates,
@@ -1485,6 +1491,13 @@ removing, or reinserting the item. This keeps the same identity for macOS and
 menu-bar managers such as Thaw; a separately inserted Compact item is no longer
 needed.
 
+**One-click end.** In Pills with the countdown visible, turning on
+"End a session by clicking the eye" removes the hold ring. A plain click
+on the open eye ends a confirmed session, even with a draft extension
+open. Click the countdown or Option-click the eye to add time. While the
+countdown is hidden the eye always opens the extension. A pending start
+ignores clicks on the eye.
+
 **One-click start.** A switch under the Menu bar picker, "Start a session
 with one click" (`oneClickStart`), off by default. Off, every style works
 as this section describes. On, in Pills, Compact and Popover, a plain left
@@ -1499,8 +1512,8 @@ does with the switch off:
   as the app handles it count; a click the app handles more than 50 ms
   late, after a stall, counts as an Option-click, since Option can be up
   by then.
-- A click during a session opens the extension (Pills), the panel
-  (Compact) or the popover. A click never ends a session.
+- A click during a session opens the extension (Pills, unless one-click
+  end applies), the panel (Compact) or the popover.
 - A click while a start is pending or an end is restoring asks for nothing
   more.
 - A default preset that no session can hold (not finite, not above zero,
@@ -1805,25 +1818,22 @@ panel do not). The popover's spacing, hover and status values live in
   without it.)
 
 ```
-☕  ( Days ? ) ( Hours ? ) ( Minutes ? )
+   ( 00 d ) ( 00 h ) ( 00 m )
 ```
 
-- Days · Hours · Minutes rather than the reference's Hours · Minutes · Seconds.
-  Seconds are meaningless for keeping a laptop awake and days are needed.
-  (Flip this in one line if you want the reference exactly.)
-- Each pill is a numeric field. Placeholder text is the unit name; typing
-  replaces it with the number and the pill grows to fit. The pills open on
-  the default field from Settings (hours unless changed). Tab and Shift-Tab
+- Each pill shows a dim `00` until a number is typed. Its unit stays
+  visible. The pills open on the default field from Settings. Tab and Shift-Tab
   move between pills, Enter starts the session, Esc collapses.
-- The "?" badge on each pill is a help affordance: hover shows a tooltip
-  ("Up to 30 days" etc.). It is not an input.
+- Hover over a pill for its range. VoiceOver reads the full unit name
+  and distinguishes an empty field from a typed zero.
 - The current interface uses inline entry, not the preset-popover proposal
   from the original design. Empty-field Enter starts the default preset.
 
 **Running state.** On Enter the pills collapse and morph into a compact
 second-resolution countdown next to the icon (or the end time, when Settings
-asks for it). Clicking the cup or countdown opens inline duration entry for an
-extension. Hold the end control to end the session. The right-click menu
+asks for it). Click the countdown to add time. By default, clicking the eye
+also opens an extension and holding the end control ends the session.
+With one-click end enabled the eye ends the session instead. The right-click menu
 contains status lines (lid, watts, Wi-Fi, frozen apps, Docker), browser
 relaunch actions, End session while running, Settings, and Quit. End session
 uses the same journaled restoration as the hold control; it leaves the app
@@ -1864,8 +1874,8 @@ Battery watts are read from `AppleSmartBattery` (`InstantAmperage` ×
   interrupted close retargets the visible movement and cancels its obsolete
   release. Reduce Motion and changes to Compact or Minimal settle the
   reservation immediately; those modes do not apply this translation.
-- Each pill is a fixed slot sized by its placeholder at the typed weight and
-  padding, so typing a digit never changes the layout.
+- Each pill reserves two monospaced digits and a unit so typing a digit
+  never changes the layout.
 - Pills appear with a staggered scale-and-fade (about 40 ms between pills)
   inside their slots, which are all in the layout from the first frame.
 - On Esc and on Enter the pills fold toward the eye: each one slides left
@@ -1879,7 +1889,8 @@ Battery watts are read from `AppleSmartBattery` (`InstantAmperage` ×
   the leading edge after the slots have left, showing what the session
   will read once the manager confirms it, in the current countdown style,
   and ticking at 1 Hz meanwhile when that is the time left; the
-  hold-to-end ring follows the confirmation. A click on the eye during
+  hold-to-end ring follows the confirmation unless one-click end is on.
+  A click on the eye during
   an Esc fold brings the pills back; during an Enter fold the pending start
   owns the bar and the click does nothing until the manager answers.
   Transitions carry their own animation,

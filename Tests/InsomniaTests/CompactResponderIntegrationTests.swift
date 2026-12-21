@@ -11,6 +11,7 @@ final class CompactResponderIntegrationTests: XCTestCase {
         let h = Harness()
         let manager = h.makeManager()
         manager.config.menuBarMode = .compact
+        manager.config.defaultFocusField = .hours
         let clock = h.clock
         let controller = StatusItemController(
             manager: manager, status: PlaceholderStatus(), showSettings: {},

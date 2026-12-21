@@ -2,11 +2,16 @@ import XCTest
 @testable import Insomnia
 
 final class ConfigTests: XCTestCase {
-    /// `Config()` as a config.json from an earlier build decodes without the
-    /// key under test: no lid-close update yet, and a missing mute key read
-    /// as off, as those builds read it.
-    private func earlierBuild() -> Config {
+    /// A config file without a focus setting predates the Days default.
+    private func existingConfig() -> Config {
         var c = Config()
+        c.defaultFocusField = .hours
+        return c
+    }
+
+    /// Before the lid-close update, a missing mute key read as off.
+    private func earlierBuild() -> Config {
+        var c = existingConfig()
         c.lidCloseDefaultsApplied = false
         c.muteOnLidClose = false
         return c
@@ -323,20 +328,20 @@ final class ConfigTests: XCTestCase {
 
     /// An empty object is what an earlier build saved minus every key. It
     /// decodes to the defaults as those builds read them, and the lid-close
-    /// update then brings it to this build's defaults, reporting the mute.
+    /// update brings the mute up to date without changing the focus.
     func testEmptyObjectIsDefaultsOnceUpdated() throws {
         var c = try Store.makeDecoder().decode(Config.self, from: Data("{}".utf8))
         XCTAssertEqual(c, earlierBuild())
         XCTAssertEqual(c.applyLidCloseDefaults(), LidCloseDefaultsChange(turnedOffFreezeAll: false, turnedOnMute: true))
         c.lidCloseDefaultsNotice = nil
-        XCTAssertEqual(c, Config())
+        XCTAssertEqual(c, existingConfig())
     }
 
     /// A config.json this build saved carries the mark; a missing mute key
     /// there (a hand edit) gets this build's default, on.
     func testThisBuildsConfigWithoutMuteKeyIsMutedByDefault() throws {
         let c = try Store.makeDecoder().decode(Config.self, from: Data(#"{"lidCloseDefaultsApplied": true}"#.utf8))
-        XCTAssertEqual(c, Config())
+        XCTAssertEqual(c, existingConfig())
         XCTAssertTrue(c.muteOnLidClose)
         let data = try Store.makeEncoder().encode(Config())
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -754,8 +759,24 @@ final class ConfigLoadTests: XCTestCase {
         try JSONDecoder().decode(Config.self, from: Data(json.utf8))
     }
 
-    func testTheDefaultFocusedFieldIsHours() {
-        XCTAssertEqual(Config().defaultFocusField, .hours)
+    func testFreshInstallsFocusDays() {
+        XCTAssertEqual(Config().defaultFocusField, .days)
+    }
+
+    func testOneClickEndRequiresAnExplicitChoiceInPillsWithTheCountdownVisible() throws {
+        XCTAssertFalse(Config().oneClickEnd)
+        XCTAssertFalse(try decode("{}").oneClickEnd)
+        var config = try decode(#"{"oneClickEnd":true}"#)
+        XCTAssertTrue(config.usesOneClickEnd)
+        config.showMenuBarCountdown = false
+        XCTAssertFalse(config.usesOneClickEnd)
+        config.showMenuBarCountdown = true
+        for style in Config.MenuBarMode.allCases {
+            config.menuBarMode = style
+            XCTAssertEqual(config.usesOneClickEnd, style == .pills)
+        }
+        let data = try JSONEncoder().encode(config)
+        XCTAssertTrue(try JSONDecoder().decode(Config.self, from: data).oneClickEnd)
     }
 
     func testAConfigFromAnEarlierBuildKeepsHoursFocused() throws {

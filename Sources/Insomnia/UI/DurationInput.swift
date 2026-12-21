@@ -25,6 +25,14 @@ struct DurationInput: Equatable, Sendable {
             }
         }
 
+        var unit: String {
+            switch self {
+            case .days: "d"
+            case .hours: "h"
+            case .minutes: "m"
+            }
+        }
+
         /// Tooltip on the pill or the popover's field.
         var help: String {
             switch self {

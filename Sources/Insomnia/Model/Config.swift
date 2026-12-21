@@ -37,6 +37,9 @@ struct Config: Codable, Equatable, Sendable {
     /// controls. Minimal adds the default length on every click, so it
     /// ignores this. Off by default, and for a config.json without the key.
     var oneClickStart: Bool = false
+    /// In Pills the countdown must remain available as the add-time target.
+    var oneClickEnd: Bool = false
+    var usesOneClickEnd: Bool { menuBarMode == .pills && showMenuBarCountdown && oneClickEnd }
 
     // Session
     /// Preset durations in seconds, the choices for the default session
@@ -45,7 +48,7 @@ struct Config: Codable, Equatable, Sendable {
     var defaultPreset: TimeInterval = 4 * 3600
     /// The pill that is focused when the pills open, for a start and for an
     /// extend.
-    var defaultFocusField: DurationInput.Field = .hours
+    var defaultFocusField: DurationInput.Field = .days
     /// What the menu bar countdown reads during a session.
     var countdownStyle: CountdownStyle = .remaining
     /// Hard ceiling on a session, including extensions. 30 days.
@@ -222,11 +225,12 @@ struct Config: Codable, Equatable, Sendable {
             menuBarMode = try legacy.decodeIfPresent(Bool.self, forKey: .compactMode) == true ? .compact : .pills
         }
         oneClickStart = try c.decodeIfPresent(Bool.self, forKey: .oneClickStart) ?? d.oneClickStart
+        oneClickEnd = try c.decodeIfPresent(Bool.self, forKey: .oneClickEnd) ?? d.oneClickEnd
         presets = try c.decodeIfPresent([TimeInterval].self, forKey: .presets) ?? d.presets
         defaultPreset = try c.decodeIfPresent(TimeInterval.self, forKey: .defaultPreset) ?? d.defaultPreset
-        // A value this build does not know falls back to hours; it must not
-        // cost the user the rest of the config.
-        defaultFocusField = (try? c.decodeIfPresent(DurationInput.Field.self, forKey: .defaultFocusField)) ?? d.defaultFocusField
+        // Preserve the historical Hours shortcut for existing configs with
+        // a missing or unrecognised field. Fresh installs start on Days.
+        defaultFocusField = (try? c.decodeIfPresent(DurationInput.Field.self, forKey: .defaultFocusField)) ?? .hours
         // Same for a style this build does not know: back to the time left.
         countdownStyle = (try? c.decodeIfPresent(CountdownStyle.self, forKey: .countdownStyle)) ?? d.countdownStyle
         maxDuration = try c.decodeIfPresent(TimeInterval.self, forKey: .maxDuration) ?? d.maxDuration

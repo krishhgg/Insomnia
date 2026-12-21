@@ -65,6 +65,12 @@ final class MenuBarModel {
     static let startFailedText = "Couldn\u{2019}t start"
 
     var phase: Phase = .idle
+
+    /// The eye can end a confirmed session even with an extension draft open.
+    func eyeEndsSession(_ manager: SessionManager) -> Bool {
+        manager.config.usesOneClickEnd && manager.isActive && (phase == .running || phase == .entering(.extend))
+    }
+
     /// Compensates for native status-item resizing so the Pills eye travels
     /// smoothly instead of jumping when its controls unfold to the right.
     var widthMotion: StatusItemWidthMotion?
