@@ -140,11 +140,10 @@ final class SessionManager {
     /// How many times `fail` has run, so an undo can tell a line it put up
     /// from one left by an earlier run.
     @ObservationIgnored private(set) var failCount = 0
-    /// Reconcile found SleepDisabled set with no session and no journal
-    /// claim: something other than Insomnia disabled sleep. Kept apart from
-    /// `lastError` so a restore failure from the same reconcile stays
-    /// visible beside it. Cleared by a session start, or by
-    /// `recheckForeignSleep()` once the bit reads 0 again.
+    /// Recovery found SleepDisabled set without a sleep claim in the journal.
+    /// Kept apart from `lastError` so a restore failure stays visible beside
+    /// it. A start, a successful sleep restore or a recheck that reads 0
+    /// clears the warning.
     private(set) var foreignSleepWarning: String?
     /// The live check found SleepDisabled 0 during this session and could
     /// not set it again (`checkSleepHeld()`): closing the lid would sleep
@@ -578,6 +577,9 @@ final class SessionManager {
     /// it is resolved.
     /// Observed, for `isEnding`.
     private(set) var pendingEnd: EndReason?
+    /// A timer retry can find the sleep claim gone because the first
+    /// attempt restored it. Keep that distinction for the notification.
+    @ObservationIgnored private var timerExpiredWithoutSleepClaim = false
     /// Ends running now: `end` from the request until it returns, and
     /// `performEnd` for the callers that run it directly. Observed, for
     /// `isEnding`.
@@ -1874,6 +1876,16 @@ final class SessionManager {
         scheduledDeadline = nil
         remainingText = ""
         countdownText = ""
+        // Recovery checks for someone else's setting after the timer notice.
+        if reason == .timer, pendingEnd != .timer || had || state.sleepDisabledByUs {
+            timerExpiredWithoutSleepClaim = !state.sleepDisabledByUs
+        }
+        // A pending end can finish after the command cleared the last
+        // journal entry. A fresh Quit still needs work of its own to report.
+        let retrying = pendingEnd != nil && reason != .quit
+        let endingWithWarning = (reason == .user || reason == .quit || reason == .timer)
+            && !state.sleepDisabledByUs && foreignSleepWarning != nil
+            && (had || retrying || state != .clean || store.sessionEntryExists())
         // Why session.json is still in place when a relaunch could act on
         // it; the end is then retried and quit refused.
         var retainedBecause: String?
@@ -1989,6 +2001,9 @@ final class SessionManager {
             // from `end()` is harmless).
             if !agentCanFinish { scheduleEndRetry(reason) }
             return .incomplete(agentArmed: agentCanFinish)
+        } else if endingWithWarning || (reason == .timer && timerExpiredWithoutSleepClaim) {
+            notifier.post(title: "Session ended", body: endBody(reason, waiting: waiting, omitSleep: true))
+            return .restored
         }
         notifier.post(title: Self.endTitle(reason, had: had), body: endBody(reason, waiting: waiting))
         return .restored
@@ -2222,6 +2237,7 @@ final class SessionManager {
         if state.sleepDisabledByUs {
             do {
                 try await sleepGuard.setSleepDisabled(false)
+                foreignSleepWarning = nil
                 clearUndone("sleep restored") { $0.sleepDisabledByUs = false }
                 Log.info("sleep restored")
             } catch let still as CommandStillRunningError {
@@ -3127,7 +3143,11 @@ final class SessionManager {
     private func reportSleepDisabledWithoutAClaim() async {
         guard !state.sleepDisabledByUs else { return }
         do {
-            if try await sleepGuard.isSleepDisabled() { reportForeignSleepDisable() }
+            if try await sleepGuard.isSleepDisabled() {
+                reportForeignSleepDisable()
+            } else {
+                foreignSleepWarning = nil
+            }
         } catch {
             Log.error("reconcile: sleep check failed: \(error.localizedDescription)")
         }
@@ -3394,13 +3414,9 @@ final class SessionManager {
         }
     }
 
-    /// `pmset -g` shows SleepDisabled 1 with no session and no journal
-    /// entry: something other than Insomnia disabled sleep, and only its
-    /// owner should re-enable it. Shown on its own menu line on every
-    /// reconcile that finds it, and posted as a notification once per
-    /// launch. The line is cleared by the next session start, whose end
-    /// sets `disablesleep 0` whoever set the bit, or by a recheck that
-    /// reads the bit as 0.
+    /// Recovery found SleepDisabled 1 without a sleep claim in the journal.
+    /// Show it on the menu whenever recovery finds it and notify once per
+    /// launch.
     private func reportForeignSleepDisable() {
         foreignSleepWarning = Self.foreignSleepLine
         guard !announcedForeignSleep else {
@@ -3411,7 +3427,7 @@ final class SessionManager {
         Log.info("reconcile: \(Self.foreignSleepLine)")
         notifier.post(
             title: Self.foreignSleepTitle,
-            body: "pmset reports SleepDisabled 1, but Insomnia has no session and did not set it, so it is left alone. To re-enable sleep: \(Self.foreignSleepCommand). Ending an Insomnia session also sets it to 0."
+            body: "pmset reports SleepDisabled 1. Insomnia left it unchanged because it has no record of disabling sleep. To re-enable sleep, run \(Self.foreignSleepCommand)."
         )
     }
 
@@ -3920,11 +3936,6 @@ final class SessionManager {
         }
     }
 
-    private func endBody(_ reason: EndReason, waiting: [SavedAudioOutput]) -> String {
-        let body = endBody(reason, outputsWaiting: !waiting.isEmpty)
-        return waiting.isEmpty ? body : "\(body) \(Self.stillMutedSentence(waiting))"
-    }
-
     /// The end notification's sentence about output devices that were not
     /// connected to get their volume back.
     nonisolated static func stillMutedSentence(_ waiting: [SavedAudioOutput]) -> String {
@@ -3951,19 +3962,21 @@ final class SessionManager {
         "\(output.label) is still muted from a lid close; Insomnia restores it when it reconnects"
     }
 
-    private func endBody(_ reason: EndReason, outputsWaiting: Bool) -> String {
-        switch reason {
-        case .timer: "Time is up. Sleep is back to normal."
-        case .user: "Ended by you. Sleep is back to normal."
-        case .quit: "Insomnia quit. Sleep is back to normal."
+    private func endBody(_ reason: EndReason, waiting: [SavedAudioOutput], omitSleep: Bool = false) -> String {
+        let sleep = omitSleep ? "" : " Sleep is back to normal."
+        let body = switch reason {
+        case .timer: "Time is up.\(sleep)"
+        case .user: "Ended by you.\(sleep)"
+        case .quit: "Insomnia quit.\(sleep)"
         case .batteryFloor: "Battery fell below \(config.endFloor)%. Sleep is back to normal."
         case .batteryUnreadable: "The battery level could not be read twice in a row, so the \(config.endFloor)% floor could not be applied. Sleep is back to normal."
         case .thermalCritical: "Thermal state is critical. Sleep is back to normal."
-        case .backstop: outputsWaiting
+        case .backstop: !waiting.isEmpty
             ? "A previous session left changes behind. Sleep is back to normal."
             : "A previous session left changes behind; everything has been undone."
         case .recoveryUnavailable: "Insomnia could not arm its recovery agent for the session found on disk, so it ended the session. Sleep is back to normal."
         case .startFailed: "Insomnia could not disable sleep, so no session was started. Sleep is back to normal."
         }
+        return waiting.isEmpty ? body : "\(body) \(Self.stillMutedSentence(waiting))"
     }
 }

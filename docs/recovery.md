@@ -105,11 +105,12 @@ reboot and installation checks are in [release validation](release-validation.md
   connected keeps its entry until it reconnects, and uninstall stops while
   one is waiting: connect it and open Insomnia, or choose "Stop waiting for
   <device>" in the menu.
-- **Sleep disabled by something else:** at launch, with no session and no
-  journal entry, a `SleepDisabled 1` in `pmset -g` is left alone: Insomnia
-  did not set it and only its owner should undo it. The menu shows a warning
-  and a notification gives the command, `sudo pmset -a disablesleep 0`.
-  Ending an Insomnia session sets it to 0 whoever set it.
+- **Sleep disabled by something else.** When a session ends, Insomnia
+  only tries to set `SleepDisabled` to 0 if its journal says it disabled
+  sleep. If recovery finds `SleepDisabled 1` without that entry, it leaves
+  the setting alone, even if you chose End or Quit during recovery or the
+  saved session expired. The menu shows a warning. The notification gives
+  the command to re-enable sleep, `sudo pmset -a disablesleep 0`.
 - **Low Power Mode:** Insomnia checks the existing setting so it does not
   claim ownership of an already-enabled preference.
 - **App Nap:** off by default. When the setting is on, Insomnia journals each

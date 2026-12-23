@@ -30,6 +30,46 @@ final class StillRunningCommandTests: XCTestCase {
         XCTAssertTrue(condition(), what)
     }
 
+    func testUnclaimedEndNeverPromisesNormalSleepAfterAStuckRestore() async throws {
+        for reason in [EndReason.timer, .user, .quit] {
+            let h = Harness()
+            defer { h.home.destroy() }
+            let now = h.clock.now
+            let deadline = reason == .timer ? now : now.addingTimeInterval(60)
+            try h.store.saveSession(Session(startedAt: now.addingTimeInterval(-60), endsAt: deadline))
+            var state = RuntimeState()
+            state.lowPowerSetByUs = true
+            try h.store.saveState(state)
+            h.guardFake.sleepDisabled = true
+            h.guardFake.lowPowerOn = true
+            h.guardFake.stillRunning = ["lowpowermode 0"]
+            let m = h.makeManager()
+
+            if reason == .timer {
+                await m.reconcile()
+            } else {
+                let gate = AsyncGate()
+                h.backstop.armGate = gate
+                let reconcile = Task { await m.reconcile() }
+                await gate.waitUntilStarted()
+                let end = await runUntilSuspended { await m.end(reason: reason) }
+                await gate.open()
+                await reconcile.value
+                _ = await end.value
+                XCTAssertNotNil(m.foreignSleepWarning)
+            }
+            XCTAssertEqual(m.pendingEnd, reason)
+            h.guardFake.exitStuckCommands()
+            await waitUntil("the end did not finish") { m.pendingEnd == nil }
+
+            XCTAssertEqual(h.guardFake.calls, reason == .timer ? ["lowpowermode 0"] : ["pmset -g", "lowpowermode 0"])
+            XCTAssertTrue(h.guardFake.sleepDisabled)
+            XCTAssertEqual(try h.store.loadState(), .clean)
+            XCTAssertEqual(h.notifier.posts.last?.title, "Session ended")
+            XCTAssertEqual(h.notifier.posts.last?.body, reason == .timer ? "Time is up." : "Ended by you.")
+        }
+    }
+
     /// The end stops at the live `disablesleep 0`: Low Power Mode is not
     /// touched, both journal flags stay, the lock stays held, quit and start
     /// are refused. The command exits 0: its undo is journaled as done under
