@@ -1,0 +1,3 @@
+import Insomnia
+
+InsomniaEntry.main()
