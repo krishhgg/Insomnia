@@ -628,6 +628,9 @@ final class SessionManager {
     /// cleared by a reconcile that leaves no session, and by an end, which
     /// restores the mode from the journal.
     @ObservationIgnored private var earlierCommandCheckOwed = false
+    /// A failed resume returns before reconcile's step 3. If a restore
+    /// leaves a command running, its retry must still make this check.
+    @ObservationIgnored private var failedResumeSleepCheckOwed = false
     /// Whether this launch has posted the notification for a SleepDisabled
     /// bit Insomnia did not set (reconcile step 3), so a bit that stays set
     /// is announced once, not on every reconcile.
@@ -1816,6 +1819,21 @@ final class SessionManager {
     private func performEnd(reason: EndReason) async -> EndOutcome {
         endsRunning += 1
         defer { endsRunning -= 1 }
+        // Only the first attempt has the session. Check ownership before
+        // the restore can clear our claim, then report the failure first.
+        if reason == .recoveryUnavailable, session != nil {
+            failedResumeSleepCheckOwed = !state.sleepDisabledByUs
+        }
+        let outcome = await restoreAndReportEnd(reason: reason)
+        if case .privilegedCommandRunning = outcome { return outcome }
+        if failedResumeSleepCheckOwed {
+            failedResumeSleepCheckOwed = false
+            await checkForForeignSleep()
+        }
+        return outcome
+    }
+
+    private func restoreAndReportEnd(reason: EndReason) async -> EndOutcome {
         let had = session != nil
         if had { lastEndReason = reason }
         Log.info("session end (\(reason.rawValue))")
@@ -3222,6 +3240,10 @@ final class SessionManager {
             }
         }
 
+        await checkForForeignSleep()
+    }
+
+    private func checkForForeignSleep() async {
         // Step 3: SleepDisabled set with no session. A disable Insomnia
         // journaled was undone in step 1, so a bit still set here was set by
         // something else (a hand-run pmset, another tool), or is still

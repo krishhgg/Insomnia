@@ -654,6 +654,34 @@ final class StillRunningCommandTests: XCTestCase {
         XCTAssertFalse(try lockIsHeld())
     }
 
+    func testFailedResumeChecksUnclaimedSleepAfterTheStuckRestoreExits() async throws {
+        let now = h.clock.now
+        try h.store.saveSession(Session(startedAt: now, endsAt: now.addingTimeInterval(60)))
+        var state = RuntimeState()
+        state.lowPowerSetByUs = true
+        try h.store.saveState(state)
+        h.backstop.failArm = true
+        h.guardFake.lowPowerOn = true
+        h.guardFake.sleepDisabled = true
+        h.guardFake.stillRunning = ["lowpowermode 0"]
+        let m = h.makeManager()
+
+        await m.reconcile()
+        await m.recheckForeignSleep()
+        XCTAssertEqual(m.pendingEnd, .recoveryUnavailable)
+        XCTAssertEqual(h.guardFake.calls, ["lowpowermode 0"])
+        XCTAssertEqual(try h.store.loadState(), state)
+
+        h.guardFake.stillRunning = []
+        h.guardFake.exitStuckCommands()
+        await waitUntil("pending end never retried") { m.pendingEnd == nil }
+        XCTAssertEqual(h.guardFake.calls, ["lowpowermode 0", "pmset -g"])
+        XCTAssertTrue(h.guardFake.sleepDisabled)
+        XCTAssertEqual(try h.store.loadState(), .clean)
+        XCTAssertEqual(m.foreignSleepWarning, SessionManager.foreignSleepLine)
+        XCTAssertEqual(h.notifier.posts.map(\.title), [SessionManager.commandRunningTitle, "Session ended", SessionManager.foreignSleepTitle])
+    }
+
     /// Reconcile re-applying sleep for a session found on disk, with that
     /// pmset left running: the session is not surfaced, the files stay, and
     /// the end that undoes it runs once the command has exited.
