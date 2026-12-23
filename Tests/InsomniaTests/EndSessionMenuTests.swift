@@ -34,13 +34,8 @@ final class EndSessionMenuTests: XCTestCase {
         return entry
     }
 
-    private func waitUntil(_ condition: () -> Bool) async -> Bool {
-        let deadline = Date().addingTimeInterval(3)
-        while Date() < deadline {
-            if condition() { return true }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        return condition()
+    private func waitUntil(_ condition: @MainActor () -> Bool) async -> Bool {
+        await InsomniaTests.waitUntil(timeout: 3, condition)
     }
 
     private func hasCompletedEnd(_ h: Harness, _ manager: SessionManager, _ control: StatusItemController) -> Bool {

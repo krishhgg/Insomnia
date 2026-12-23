@@ -31,7 +31,7 @@ final class LogPrivacyTests: XCTestCase {
             entries = try store.getEntries(at: store.position(date: since), matching: predicate)
                 .compactMap { $0 as? OSLogEntryLog }
             if entries.count >= 3 { break }
-            Thread.sleep(forTimeInterval: 0.1)
+            Thread.sleep(forTimeInterval: 0.02)
         } while Date() < deadline
         if entries.contains(where: { $0.category == "privacy-probe" && $0.composedMessage.contains(token) }) {
             throw XCTSkip("private data logging is enabled on this Mac, so the unified log returns message bodies in clear")

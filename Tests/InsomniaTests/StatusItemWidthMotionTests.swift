@@ -15,13 +15,11 @@ final class StatusItemWidthMotionTests: XCTestCase {
             let controller = StatusItemController(manager: manager, status: PlaceholderStatus(), showSettings: {})
             let motion = try XCTUnwrap(controller.model.widthMotion)
             controller.expand(mode: .start)
-            try? await Task.sleep(for: .milliseconds(150))
+            let expanded = await waitUntil { controller.widthTarget > 32 }
+            XCTAssertTrue(expanded)
             XCTAssertGreaterThan(controller.widthTarget, 32)
             controller.collapse()
-            let deadline = Date().addingTimeInterval(2)
-            while motion.reservedWidth == motion.displayedWidth && Date() < deadline {
-                try? await Task.sleep(for: .milliseconds(5))
-            }
+            _ = await waitUntil { motion.reservedWidth != motion.displayedWidth }
             XCTAssertGreaterThan(motion.reservedWidth, motion.displayedWidth, "closing keeps native room during the eye's return")
 
             manager.config.menuBarMode = mode
@@ -56,7 +54,7 @@ final class StatusItemWidthMotionTests: XCTestCase {
     @MainActor
     func testFirstLayoutWritesImmediatelyAndGrowthWritesOnlyOnce() async {
         var writes: [CGFloat] = []
-        let motion = StatusItemWidthMotion(writer: StatusWidthWriter { writes.append($0) }, duration: 0.03)
+        let motion = StatusItemWidthMotion(writer: StatusWidthWriter { writes.append($0) }, duration: 0.01)
 
         motion.retarget(32, reduceMotion: false)
         XCTAssertEqual(motion.reservedWidth, 32)
@@ -68,14 +66,14 @@ final class StatusItemWidthMotionTests: XCTestCase {
         XCTAssertEqual(motion.displayedWidth, 192)
         XCTAssertEqual(writes, [32, 192])
         motion.retarget(192, reduceMotion: false)
-        try? await Task.sleep(for: .seconds(motion.settleDuration + 0.05))
+        try? await Task.sleep(for: .seconds(motion.settleDuration + 0.03))
         XCTAssertEqual(writes, [32, 192], "animation and repeated layout reports do not resize the system item")
     }
 
     @MainActor
     func testShrinkKeepsTheReservationUntilTheReturnMotionFinishes() async {
         var writes: [CGFloat] = []
-        let motion = StatusItemWidthMotion(writer: StatusWidthWriter { writes.append($0) }, duration: 0.03)
+        let motion = StatusItemWidthMotion(writer: StatusWidthWriter { writes.append($0) }, duration: 0.01)
         motion.retarget(192, reduceMotion: false)
 
         motion.retarget(32, reduceMotion: false)
@@ -83,7 +81,8 @@ final class StatusItemWidthMotionTests: XCTestCase {
         XCTAssertEqual(motion.displayedWidth, 32)
         XCTAssertEqual(writes, [192], "the window cannot shrink before the content arrives")
 
-        try? await Task.sleep(for: .seconds(motion.settleDuration + 0.05))
+        let shrunk = await waitUntil { motion.reservedWidth == 32 }
+        XCTAssertTrue(shrunk)
         XCTAssertEqual(motion.reservedWidth, 32)
         XCTAssertEqual(motion.displayedWidth, 32)
         XCTAssertEqual(writes, [192, 32])
@@ -92,7 +91,7 @@ final class StatusItemWidthMotionTests: XCTestCase {
     @MainActor
     func testReopeningInsideTheReservedWidthCancelsThePendingShrink() async {
         var writes: [CGFloat] = []
-        let motion = StatusItemWidthMotion(writer: StatusWidthWriter { writes.append($0) }, duration: 0.03)
+        let motion = StatusItemWidthMotion(writer: StatusWidthWriter { writes.append($0) }, duration: 0.01)
         motion.retarget(192, reduceMotion: false)
         motion.retarget(32, reduceMotion: false)
 
@@ -102,7 +101,7 @@ final class StatusItemWidthMotionTests: XCTestCase {
         XCTAssertEqual(motion.reservedWidth, 192)
         XCTAssertEqual(motion.displayedWidth, 192)
 
-        try? await Task.sleep(for: .seconds(motion.settleDuration + 0.05))
+        try? await Task.sleep(for: .seconds(motion.settleDuration + 0.03))
         XCTAssertEqual(motion.reservedWidth, 192)
         XCTAssertEqual(writes, [192], "an obsolete close must not resize a reopened item")
     }
@@ -110,14 +109,15 @@ final class StatusItemWidthMotionTests: XCTestCase {
     @MainActor
     func testANewerShrinkReplacesTheOldLanding() async {
         var writes: [CGFloat] = []
-        let motion = StatusItemWidthMotion(writer: StatusWidthWriter { writes.append($0) }, duration: 0.03)
+        let motion = StatusItemWidthMotion(writer: StatusWidthWriter { writes.append($0) }, duration: 0.01)
         motion.retarget(192, reduceMotion: false)
         motion.retarget(32, reduceMotion: false)
         motion.retarget(96, reduceMotion: false)
 
         XCTAssertEqual(motion.reservedWidth, 192)
         XCTAssertEqual(motion.displayedWidth, 96)
-        try? await Task.sleep(for: .seconds(motion.settleDuration + 0.05))
+        let landed = await waitUntil { motion.reservedWidth == 96 }
+        XCTAssertTrue(landed)
         XCTAssertEqual(motion.reservedWidth, 96)
         XCTAssertEqual(writes, [192, 96], "only the current landing is allowed to commit")
     }
@@ -125,7 +125,7 @@ final class StatusItemWidthMotionTests: XCTestCase {
     @MainActor
     func testReduceMotionCommitsImmediatelyAndCancelsAPendingShrink() async {
         var writes: [CGFloat] = []
-        let motion = StatusItemWidthMotion(writer: StatusWidthWriter { writes.append($0) }, duration: 0.03)
+        let motion = StatusItemWidthMotion(writer: StatusWidthWriter { writes.append($0) }, duration: 0.01)
         motion.retarget(192, reduceMotion: true)
         motion.retarget(32, reduceMotion: false)
 
@@ -138,7 +138,7 @@ final class StatusItemWidthMotionTests: XCTestCase {
         motion.retarget(192, reduceMotion: true)
         XCTAssertEqual(motion.reservedWidth, 192)
         XCTAssertEqual(motion.displayedWidth, 192)
-        try? await Task.sleep(for: .seconds(motion.settleDuration + 0.05))
+        try? await Task.sleep(for: .seconds(motion.settleDuration + 0.03))
         XCTAssertEqual(writes, [192, 32, 192], "the previous animated close cannot commit later")
     }
 }

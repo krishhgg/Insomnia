@@ -388,8 +388,9 @@ final class ResumeFrozenCommandTests: XCTestCase {
         guard FileManager.default.isExecutableFile(atPath: builtBinary.path) else {
             throw XCTSkip("no built Insomnia executable at \(builtBinary.path)")
         }
-        for parent in [ParentAlarm.default, .ignored, .blocked] {
-            let end = try spawnWithOpenInput(lifetime: "1", parent: parent)
+        let parents: [ParentAlarm] = [.default, .ignored, .blocked]
+        let results = try spawnAllWithOpenInput(lifetime: "1", parents: parents)
+        for (parent, end) in zip(parents, results) {
             XCTAssertTrue(end.endedByItself, "\(parent): still running after 15 s")
             XCTAssertEqual(end.status & 0x7f, SIGALRM, "\(parent): wait status \(end.status)")
             XCTAssertGreaterThan(end.seconds, 0.5, "\(parent): ended before its lifetime")
@@ -398,79 +399,135 @@ final class ResumeFrozenCommandTests: XCTestCase {
 
     private enum ParentAlarm { case `default`, ignored, blocked }
 
-    /// Spawns the built binary with `--resume-frozen <lifetime>` and a pipe
-    /// on standard input that stays open, and waits up to 15 s for it to
-    /// end. `parent` is the SIGALRM state it inherits: the default, ignored
-    /// (a bash that runs `trap '' ALRM` and then execs it), or blocked (the
-    /// spawn mask). If it is still running then, the pipe is closed and it
-    /// is reaped once it exits on end of input.
-    private func spawnWithOpenInput(lifetime: String, parent: ParentAlarm) throws -> (status: Int32, seconds: TimeInterval, endedByItself: Bool) {
-        let home = TempHome()
-        defer { home.destroy() }
-        var fds: [Int32] = [0, 0]
-        guard pipe(&fds) == 0 else { throw XCTSkip("pipe failed: errno \(errno)") }
-        let (readEnd, writeEnd) = (fds[0], fds[1])
-        var writeOpen = true
+    private struct SpawnedChild {
+        let parent: ParentAlarm
+        let pid: pid_t
+        let start: UInt64
+        let homeRoot: URL
+        var writeEnd: Int32
+        var writeOpen: Bool = true
+        var status: Int32 = 0
+        var seconds: TimeInterval = 0
+        var endedByItself: Bool = false
+    }
+
+    /// Spawns all `parents` concurrently with `--resume-frozen <lifetime>` and
+    /// an open stdin pipe, then polls `waitpid` across all children together
+    /// so their 1 s lifetimes overlap. Uses per-child temp directories in
+    /// `envp` without mutating the test process's environment.
+    private func spawnAllWithOpenInput(
+        lifetime: String,
+        parents: [ParentAlarm]
+    ) throws -> [(status: Int32, seconds: TimeInterval, endedByItself: Bool)] {
+        var children: [SpawnedChild] = []
         defer {
-            close(readEnd)
-            if writeOpen { close(writeEnd) }
+            // Close all parent pipe writers first so no sibling holds another
+            // child's stdin open while reaping.
+            for idx in children.indices where children[idx].writeOpen {
+                close(children[idx].writeEnd)
+                children[idx].writeOpen = false
+            }
+            for idx in children.indices {
+                if !children[idx].endedByItself {
+                    var status: Int32 = 0
+                    while waitpid(children[idx].pid, &status, 0) == -1 && errno == EINTR {}
+                }
+                try? FileManager.default.removeItem(at: children[idx].homeRoot)
+            }
         }
-
-        var actions: posix_spawn_file_actions_t?
-        posix_spawn_file_actions_init(&actions)
-        defer { posix_spawn_file_actions_destroy(&actions) }
-        posix_spawn_file_actions_adddup2(&actions, readEnd, 0)
-        posix_spawn_file_actions_addclose(&actions, readEnd)
-        posix_spawn_file_actions_addclose(&actions, writeEnd)
-        posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0)
-        posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0)
-
-        var attr: posix_spawnattr_t?
-        posix_spawnattr_init(&attr)
-        defer { posix_spawnattr_destroy(&attr) }
-        var mask = sigset_t()
-        sigemptyset(&mask)
-        if parent == .blocked { sigaddset(&mask, SIGALRM) }
-        var defaults = sigset_t()
-        sigemptyset(&defaults)
-        sigaddset(&defaults, SIGALRM)
-        posix_spawnattr_setsigmask(&attr, &mask)
-        posix_spawnattr_setsigdefault(&attr, &defaults)
-        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF))
 
         let binary = builtBinary.path
-        let arguments = parent == .ignored
-            ? ["/bin/bash", "-c", #"trap '' ALRM; exec "$0" "$@""#, binary, "--resume-frozen", lifetime]
-            : [binary, "--resume-frozen", lifetime]
-        let argv: [UnsafeMutablePointer<CChar>?] = arguments.map { strdup($0) } + [nil]
-        let environment = ["INSOMNIA_HOME=\(home.root.path)", "PATH=/usr/bin:/bin"]
-        let envp: [UnsafeMutablePointer<CChar>?] = environment.map { strdup($0) } + [nil]
-        defer { (argv + envp).forEach { free($0) } }
-
-        // The clock starts before the spawn, so the time measured is never
-        // shorter than the binary's own: it cannot arm its alarm before
-        // `start`, however late the test gets to run again.
-        let start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
-        func elapsed() -> TimeInterval { TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start) / 1e9 }
-        var pid: pid_t = 0
-        let spawned = posix_spawn(&pid, arguments[0], &actions, &attr, argv, envp)
-        guard spawned == 0, pid > 0 else { throw XCTSkip("posix_spawn failed: \(spawned)") }
-        var status: Int32 = 0
-        var endedByItself = false
-        while elapsed() < 15 {
-            if waitpid(pid, &status, WNOHANG) == pid {
-                endedByItself = true
-                break
+        for parent in parents {
+            let homeRoot = ProcessTestHome.root
+                .appendingPathComponent("resume-alarm-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: homeRoot, withIntermediateDirectories: true)
+            var fds: [Int32] = [0, 0]
+            guard pipe(&fds) == 0 else {
+                try? FileManager.default.removeItem(at: homeRoot)
+                throw XCTSkip("pipe failed: errno \(errno)")
             }
-            Thread.sleep(forTimeInterval: 0.02)
+            let (readEnd, writeEnd) = (fds[0], fds[1])
+            // Prevent later posix_spawn calls from inheriting earlier children's
+            // pipe descriptors; adddup2 below clears FD_CLOEXEC on fd 0 in this child.
+            _ = fcntl(readEnd, F_SETFD, FD_CLOEXEC)
+            _ = fcntl(writeEnd, F_SETFD, FD_CLOEXEC)
+
+            var actions: posix_spawn_file_actions_t?
+            posix_spawn_file_actions_init(&actions)
+            defer { posix_spawn_file_actions_destroy(&actions) }
+            posix_spawn_file_actions_adddup2(&actions, readEnd, 0)
+            posix_spawn_file_actions_addclose(&actions, readEnd)
+            posix_spawn_file_actions_addclose(&actions, writeEnd)
+            posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0)
+            posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0)
+
+            var attr: posix_spawnattr_t?
+            posix_spawnattr_init(&attr)
+            defer { posix_spawnattr_destroy(&attr) }
+            var mask = sigset_t()
+            sigemptyset(&mask)
+            if parent == .blocked { sigaddset(&mask, SIGALRM) }
+            var defaults = sigset_t()
+            sigemptyset(&defaults)
+            sigaddset(&defaults, SIGALRM)
+            posix_spawnattr_setsigmask(&attr, &mask)
+            posix_spawnattr_setsigdefault(&attr, &defaults)
+            posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF))
+
+            let arguments = parent == .ignored
+                ? ["/bin/bash", "-c", #"trap '' ALRM; exec "$0" "$@""#, binary, "--resume-frozen", lifetime]
+                : [binary, "--resume-frozen", lifetime]
+            let argv: [UnsafeMutablePointer<CChar>?] = arguments.map { strdup($0) } + [nil]
+            let environment = ["INSOMNIA_HOME=\(homeRoot.path)", "PATH=/usr/bin:/bin"]
+            let envp: [UnsafeMutablePointer<CChar>?] = environment.map { strdup($0) } + [nil]
+            defer { (argv + envp).forEach { free($0) } }
+
+            let start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+            var pid: pid_t = 0
+            let spawned = posix_spawn(&pid, arguments[0], &actions, &attr, argv, envp)
+            guard spawned == 0, pid > 0 else {
+                close(readEnd)
+                close(writeEnd)
+                try? FileManager.default.removeItem(at: homeRoot)
+                throw XCTSkip("posix_spawn failed: \(spawned)")
+            }
+            close(readEnd)
+            children.append(SpawnedChild(
+                parent: parent, pid: pid, start: start,
+                homeRoot: homeRoot, writeEnd: writeEnd
+            ))
         }
-        let seconds = elapsed()
-        if !endedByItself {
-            close(writeEnd)
-            writeOpen = false
-            while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
+
+        let overallStart = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+        func elapsed(since start: UInt64) -> TimeInterval {
+            TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start) / 1e9
         }
-        return (status, seconds, endedByItself)
+        while elapsed(since: overallStart) < 15 {
+            var remaining = 0
+            for idx in children.indices where !children[idx].endedByItself {
+                var status: Int32 = 0
+                if waitpid(children[idx].pid, &status, WNOHANG) == children[idx].pid {
+                    children[idx].status = status
+                    children[idx].seconds = elapsed(since: children[idx].start)
+                    children[idx].endedByItself = true
+                } else {
+                    remaining += 1
+                }
+            }
+            if remaining == 0 { break }
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        for idx in children.indices where !children[idx].endedByItself && children[idx].writeOpen {
+            children[idx].seconds = elapsed(since: children[idx].start)
+            close(children[idx].writeEnd)
+            children[idx].writeOpen = false
+        }
+        for idx in children.indices where !children[idx].endedByItself {
+            var status: Int32 = 0
+            while waitpid(children[idx].pid, &status, 0) == -1 && errno == EINTR {}
+            children[idx].status = status
+        }
+        return children.map { ($0.status, $0.seconds, $0.endedByItself) }
     }
 
     /// The child's BSD info, or nil when the kernel has none for it.
@@ -485,7 +542,7 @@ final class ResumeFrozenCommandTests: XCTestCase {
         let deadline = Date(timeIntervalSinceNow: 5)
         repeat {
             if let i = info(pid), condition(i) { return i }
-            Thread.sleep(forTimeInterval: 0.01)
+            Thread.sleep(forTimeInterval: 0.002)
         } while Date() < deadline
         return nil
     }

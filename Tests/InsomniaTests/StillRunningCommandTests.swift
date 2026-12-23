@@ -22,12 +22,9 @@ final class StillRunningCommandTests: XCTestCase {
 
     /// The waiter runs on the main actor after the fake child exits; poll
     /// for its effect rather than counting yields.
-    private func waitUntil(_ what: String, _ condition: () -> Bool) async {
-        let deadline = Date().addingTimeInterval(5)
-        while !condition(), Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(20))
-        }
-        XCTAssertTrue(condition(), what)
+    private func waitUntil(_ what: String, _ condition: @MainActor () -> Bool) async {
+        let ok = await InsomniaTests.waitUntil(timeout: 5, condition)
+        XCTAssertTrue(ok, what)
     }
 
     /// The end stops at the live `disablesleep 0`: Low Power Mode is not
@@ -293,15 +290,15 @@ final class StillRunningCommandTests: XCTestCase {
         h.processes.run(4321, as: identity)
         // Stands in for the command, which holds the lock through its stdin.
         let command = try XCTUnwrap(try RecoveryLock(url: h.home.paths.recoveryLock).tryAcquire())
-        let m = h.makeManager(retryDelay: 0.1)
+        let m = h.makeManager(retryDelay: 0.02)
         let resyncs = Locked<[Bool]>([])
         m.resyncAfterCommand = { resyncs.value.append($0) }
         let floors = FloorRuleDriver(manager: m, notifier: h.notifier)
 
         await m.reconcile()
         // Long enough for several refused retries: each waits out the
-        // 0.3 s lock bound, then 0.1 s.
-        try await Task.sleep(for: .seconds(1.5))
+        // 0.02 s lock bound, then 0.02 s.
+        try await Task.sleep(for: .milliseconds(250))
 
         XCTAssertNil(m.session)
         XCTAssertTrue(m.lastError?.hasPrefix("reconcile skipped, nothing changed") == true, m.lastError ?? "")
@@ -335,7 +332,7 @@ final class StillRunningCommandTests: XCTestCase {
     func testLaunchReconcileWaitingToRunAgainIsDroppedForAnEnd() async throws {
         _ = try liveSessionOnDisk()
         let other = try XCTUnwrap(try RecoveryLock(url: h.home.paths.recoveryLock).tryAcquire())
-        let m = h.makeManager(retryDelay: 0.2)
+        let m = h.makeManager(retryDelay: 0.03)
 
         await m.reconcile()
         XCTAssertNil(m.session)
@@ -344,7 +341,7 @@ final class StillRunningCommandTests: XCTestCase {
         other.release()
         await waitUntil("the end was never retried") { m.pendingEnd == nil }
         // Past the time any reconcile retry would have run.
-        try await Task.sleep(for: .seconds(1))
+        try await Task.sleep(for: .milliseconds(150))
 
         XCTAssertNil(m.session)
         XCTAssertNil(try h.store.loadSession())
@@ -375,7 +372,7 @@ final class StillRunningCommandTests: XCTestCase {
         let stateFile = h.home.paths.stateFile
         let journal = try Data(contentsOf: stateFile)
         try Data("{".utf8).write(to: stateFile)
-        let m = h.makeManager(retryDelay: 0.1)
+        let m = h.makeManager(retryDelay: 0.02)
         let resyncs = Locked<[Bool]>([])
         m.resyncAfterCommand = { resyncs.value.append($0) }
         let floors = FloorRuleDriver(manager: m, notifier: h.notifier)
@@ -797,7 +794,7 @@ final class StillRunningCommandTests: XCTestCase {
         var earlier = RuntimeState()
         earlier.savedAudioOutputs = [headset]
         try h.store.saveState(earlier)
-        let m = h.makeManager(retryDelay: 0.2)
+        let m = h.makeManager(retryDelay: 0.02)
         await m.reconcile()
         XCTAssertEqual(m.outputsWaitingForRestore, [headset])
         await m.start(duration: 3600)
@@ -849,7 +846,7 @@ final class StillRunningCommandTests: XCTestCase {
     /// another process holds it, nothing is checked or replayed, and the
     /// pass runs again after the retry delay instead of being dropped.
     func testCheckAfterTheCommandRunsAgainAfterABusyLock() async throws {
-        let m = h.makeManager(retryDelay: 0.2)
+        let m = h.makeManager(retryDelay: 0.02)
         let resyncs = Locked<[Bool]>([])
         m.resyncAfterCommand = { resyncs.value.append($0) }
         await m.start(duration: 3600)
@@ -909,7 +906,7 @@ final class StillRunningCommandTests: XCTestCase {
     /// flag for the rest of the session: the mode reads off, the ownership
     /// is cleared, and the floors run again and switch the mode on.
     func testCheckThatCouldNotReadTheModeRunsAgain() async throws {
-        let m = h.makeManager(retryDelay: 0.2)
+        let m = h.makeManager(retryDelay: 0.02)
         let floorRuns = floorsOnBattery(m) { [guardFake = h.guardFake] in
             // Each pass reads the mode before the floors run; only the
             // first read fails.
@@ -942,7 +939,7 @@ final class StillRunningCommandTests: XCTestCase {
     /// ownership and runs no second `lowpowermode 0`, and the floors switch
     /// the mode on again.
     func testCheckThatCouldNotWriteTheJournalRunsAgain() async throws {
-        let m = h.makeManager(retryDelay: 0.2)
+        let m = h.makeManager(retryDelay: 0.02)
         let dir = h.home.paths.appSupport.path
         addTeardownBlock { _ = chmod(dir, 0o755) }
         let floorRuns = floorsOnBattery(m) {
@@ -972,7 +969,7 @@ final class StillRunningCommandTests: XCTestCase {
     /// checked or replayed, and the pass runs again after the retry delay
     /// until the file is fixed, instead of being dropped.
     func testCheckAfterTheCommandRunsAgainOnceTheJournalReadsAgain() async throws {
-        let m = h.makeManager(retryDelay: 0.2)
+        let m = h.makeManager(retryDelay: 0.02)
         let floorRuns = floorsOnBattery(m) {}
         try await startWithRollbackLeftRunning(m)
         let stateFile = h.home.paths.stateFile
@@ -997,7 +994,7 @@ final class StillRunningCommandTests: XCTestCase {
     /// the mode or run the floors, which would switch the mode on with the
     /// session ending: the end owes the cleanup and restores it all.
     func testPassWaitingForTheJournalLeavesAPendingEndTheCleanup() async throws {
-        let m = h.makeManager(retryDelay: 0.2)
+        let m = h.makeManager(retryDelay: 0.03)
         let floorRuns = floorsOnBattery(m) {}
         try await startWithRollbackLeftRunning(m)
         let stateFile = h.home.paths.stateFile
@@ -1013,7 +1010,7 @@ final class StillRunningCommandTests: XCTestCase {
         XCTAssertEqual(m.pendingEnd, .user)
         try journal.write(to: stateFile)
         let calls = h.guardFake.calls
-        try await Task.sleep(for: .milliseconds(600))
+        try await Task.sleep(for: .milliseconds(120))
 
         XCTAssertEqual(floorRuns.value, 0, "the floors ran with an end pending")
         XCTAssertEqual(h.guardFake.calls, calls, "the pass ran with an end pending")
@@ -1030,7 +1027,7 @@ final class StillRunningCommandTests: XCTestCase {
     /// exits 0, the ownership is cleared, and the floors switch the mode
     /// on again.
     func testCheckWhoseSwitchOffFailsKeepsTheOwnershipAndRunsAgain() async throws {
-        let m = h.makeManager(retryDelay: 0.2)
+        let m = h.makeManager(retryDelay: 0.02)
         let flags = Locked<[Bool?]>([])
         let floorRuns = floorsOnBattery(m) { [guardFake = h.guardFake, store = h.store] in
             flags.value.append(try? store.loadState()?.lowPowerSetByUs)
@@ -1072,7 +1069,7 @@ final class StillRunningCommandTests: XCTestCase {
         XCTAssertEqual(try h.store.loadState()?.lowPowerSetByUs, true, "ownership cleared beside the live switch-off")
         XCTAssertTrue(try lockIsHeld(), "recovery lock released with the check's switch-off still running")
         XCTAssertTrue(try XCTUnwrap(m.commandWarning).contains("sudo kill 4243"), m.commandWarning ?? "")
-        try await Task.sleep(for: .milliseconds(300))
+        try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(floorRuns.value, 0, "the floors ran beside the live switch-off")
 
         h.guardFake.stillRunning = []
@@ -1241,7 +1238,7 @@ final class StillRunningCommandTests: XCTestCase {
     /// check runs no second `lowpowermode 0` after the one that exited 0.
     /// The line goes with the entry while the session still runs.
     func testLateSwitchOffWhoseClearFailsIsShownInTheMenu() async throws {
-        let m = h.makeManager(retryDelay: 0.2)
+        let m = h.makeManager(retryDelay: 0.03)
         m.resyncAfterCommand = { _ in }
         try await startWithRollbackLeftRunning(m)
         let before = h.guardFake.calls
@@ -1257,7 +1254,7 @@ final class StillRunningCommandTests: XCTestCase {
         XCTAssertTrue(error.hasSuffix("it will be retried"), error)
         XCTAssertEqual(try h.store.loadState()?.lowPowerSetByUs, true)
         XCTAssertFalse(h.guardFake.lowPowerOn)
-        try await Task.sleep(for: .milliseconds(500))
+        try await Task.sleep(for: .milliseconds(120))
         XCTAssertEqual(m.lastError, error, "a retried check that only logs took the line away")
 
         try lockJournal(false)

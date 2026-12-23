@@ -74,17 +74,22 @@ final class MinimalIconTests: XCTestCase {
             var down = true
             var pointerX: CGFloat = 100
             var ends = 0
-            let view = MinimalIconMouseView(holdDuration: 0.3, clock: { now })
+            let view = MinimalIconMouseView(holdDuration: 0.04, clock: { now })
             view.update(isEnabled: true, sessionActive: true,
                         onTap: { XCTFail("A hold must not add time") },
                         onHold: { ends += 1 }, onPressedChange: { _ in },
                         isPressed: { down }, pointer: { CGPoint(x: pointerX, y: 50) })
             view.mouseDown(with: mouse(.leftMouseDown))
-            try await Task.sleep(for: .seconds(0.1))
+            await Task.yield()
             // No release and no drag event: only the hold task can notice.
             down = item.down
             pointerX += item.slide
-            try await Task.sleep(for: .seconds(0.6))
+            if item.ends > 0 {
+                let fired = await waitUntil(timeout: 2) { ends == item.ends }
+                XCTAssertTrue(fired, "button down: \(item.down), pointer moved \(item.slide) pt")
+            } else {
+                try await Task.sleep(for: .milliseconds(80))
+            }
             XCTAssertEqual(ends, item.ends, "button down: \(item.down), pointer moved \(item.slide) pt")
             now += 1
             view.mouseUp(with: mouse(.leftMouseUp))
@@ -268,7 +273,7 @@ final class MinimalIconTests: XCTestCase {
         var down = true
         var ends = 0
         var taps = 0
-        let view = MinimalIconMouseView(clock: { now })
+        let view = MinimalIconMouseView(holdDuration: 0.02, clock: { now })
         view.update(isEnabled: true, sessionActive: true,
                     onTap: { taps += 1 }, onHold: { ends += 1 }, onPressedChange: { _ in },
                     isPressed: { down }, pointer: { CGPoint(x: 100, y: 50) })
@@ -276,7 +281,7 @@ final class MinimalIconTests: XCTestCase {
         now += 1
         down = false
         view.mouseUp(with: mouse(.leftMouseUp))
-        try await Task.sleep(for: .seconds(0.9))
+        try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(ends, 0, "a late release must not end the session")
         XCTAssertEqual(taps, 0, "nor add time")
     }

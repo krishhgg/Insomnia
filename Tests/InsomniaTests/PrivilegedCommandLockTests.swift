@@ -41,14 +41,15 @@ final class PrivilegedCommandLockTests: XCTestCase {
         printf '%s' "$*" > '\(file("args"))'
         printf '' > '\(file("ready"))'
         i=0
-        while [ ! -e '\(file("go"))' ] && [ -d '\(dir.path)' ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done
+        while [ ! -e '\(file("go"))' ] && [ -d '\(dir.path)' ] && [ $i -lt 2000 ]; do sleep 0.01; i=$((i+1)); done
         exit 0
         """)
     }
 
     private func waitForFile(_ path: String) async throws {
-        for _ in 0..<500 where !FileManager.default.fileExists(atPath: path) {
-            try await Task.sleep(for: .milliseconds(10))
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !FileManager.default.fileExists(atPath: path), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(2))
         }
         XCTAssertTrue(FileManager.default.fileExists(atPath: path), "child never started")
     }
@@ -102,7 +103,7 @@ final class PrivilegedCommandLockTests: XCTestCase {
             _ = try await CancellableCommand().run(exe, [], timeout: 5, holding: handle)
             XCTFail("ran with a released lock")
         } catch ShellError.launchFailed {}
-        try await Task.sleep(for: .milliseconds(200))
+        try await Task.sleep(for: .milliseconds(30))
         XCTAssertFalse(FileManager.default.fileExists(atPath: file("ready")), "the command was launched")
     }
 
@@ -114,11 +115,12 @@ final class PrivilegedCommandLockTests: XCTestCase {
         let sudo = try waiter("sudo", ignoreTerm: true)
         let ready = file("ready")
         let runner = CancellableCommand(beforeDeadline: {
-            for _ in 0..<500 where !FileManager.default.fileExists(atPath: ready) {
-                try? await Task.sleep(for: .milliseconds(10))
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !FileManager.default.fileExists(atPath: ready), ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(2))
             }
         })
-        let pmset = PmsetSleepGuard(sudo: sudo, pmset: "/usr/bin/pmset", timeout: 0.2, stopGrace: 0.3, runner: runner)
+        let pmset = PmsetSleepGuard(sudo: sudo, pmset: "/usr/bin/pmset", timeout: 0.05, stopGrace: 0.08, runner: runner)
         let handle = try XCTUnwrap(try lock.tryAcquire())
 
         var leftRunning: UnfinishedCommand?
@@ -134,7 +136,7 @@ final class PrivilegedCommandLockTests: XCTestCase {
         handle.release()
 
         XCTAssertFalse(try lockIsFree(), "the crash freed the lock beside the live sudo pmset")
-        try await Task.sleep(for: .milliseconds(300))
+        try await Task.sleep(for: .milliseconds(80))
         XCTAssertFalse(try lockIsFree())
         FileManager.default.createFile(atPath: file("go"), contents: nil)
         await command.waitUntilExit()
@@ -190,7 +192,7 @@ final class PrivilegedCommandLockTests: XCTestCase {
             XCTAssertEqual(error.status, -1)
             XCTAssertTrue(error.stderr.contains("no recovery transaction holds the lock"), error.stderr)
         }
-        try await Task.sleep(for: .milliseconds(200))
+        try await Task.sleep(for: .milliseconds(30))
         XCTAssertFalse(FileManager.default.fileExists(atPath: file("ready")), "the command was launched")
     }
 }

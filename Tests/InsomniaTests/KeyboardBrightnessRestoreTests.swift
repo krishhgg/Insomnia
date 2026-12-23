@@ -11,7 +11,7 @@ final class KeyboardBrightnessRestoreTests: XCTestCase {
 
     override func setUp() async throws {
         h = Harness()
-        m = h.makeManager(reassertDelay: .milliseconds(150))
+        m = h.makeManager(reassertDelay: .milliseconds(80))
         m.config.freezeList = []
         m.config.dockerRule = false
         m.config.muteOnLidClose = false
@@ -35,7 +35,8 @@ final class KeyboardBrightnessRestoreTests: XCTestCase {
         await actions.onClose()
         XCTAssertNil(try h.store.loadState()?.savedKeyboardBrightness)
         await actions.onOpen()
-        try await Task.sleep(for: .milliseconds(300))
+        _ = await waitUntil(timeout: 2) { self.h.display.sets.count >= 3 }
+        try await Task.sleep(for: .milliseconds(120))
         XCTAssertEqual(h.keyboard.sets, [])
         XCTAssertEqual(h.display.sets, [0, 0.7, 0.7])
     }
@@ -80,7 +81,7 @@ final class KeyboardBrightnessRestoreTests: XCTestCase {
     func testLegacyZeroClearsWithoutWriteOrReassert() async throws {
         try m.journal { $0.savedKeyboardBrightness = 0 }
         await actions.onOpen()
-        try await Task.sleep(for: .milliseconds(300))
+        try await Task.sleep(for: .milliseconds(180))
         XCTAssertEqual(h.keyboard.sets, [])
         XCTAssertNil(try h.store.loadState()?.savedKeyboardBrightness)
         XCTAssertNil(sampler.last?.keyboard)
@@ -137,7 +138,8 @@ final class KeyboardBrightnessRestoreTests: XCTestCase {
     func testPositiveRestoreAndReassertStillWork() async throws {
         await actions.onClose()
         await actions.onOpen()
-        try await Task.sleep(for: .milliseconds(300))
+        let reasserted = await waitUntil(timeout: 2) { self.h.keyboard.sets.count >= 3 }
+        XCTAssertTrue(reasserted)
         XCTAssertEqual(h.keyboard.sets, [0, 0.5, 0.5])
     }
 
@@ -147,7 +149,7 @@ final class KeyboardBrightnessRestoreTests: XCTestCase {
         h.keyboard.brightness = 0
         await actions.onClose()
         XCTAssertNil(try h.store.loadState()?.savedKeyboardBrightness)
-        try await Task.sleep(for: .milliseconds(300))
+        try await Task.sleep(for: .milliseconds(180))
         XCTAssertEqual(h.keyboard.sets, [0, 0.5])
     }
 

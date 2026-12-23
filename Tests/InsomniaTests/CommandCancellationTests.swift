@@ -42,8 +42,9 @@ final class CommandCancellationTests: XCTestCase {
     }
 
     private func waitForFile(_ path: String) async throws {
-        for _ in 0..<200 where !FileManager.default.fileExists(atPath: path) {
-            try await Task.sleep(for: .milliseconds(10))
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !FileManager.default.fileExists(atPath: path), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(2))
         }
         XCTAssertTrue(FileManager.default.fileExists(atPath: path), "child never started")
     }
@@ -53,9 +54,10 @@ final class CommandCancellationTests: XCTestCase {
     }
 
     private func assertGone(_ pid: pid_t) async throws {
-        for _ in 0..<300 {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while ContinuousClock.now < deadline {
             if kill(pid, 0) != 0, errno == ESRCH { return }
-            try await Task.sleep(for: .milliseconds(10))
+            try await Task.sleep(for: .milliseconds(2))
         }
         XCTFail("child \(pid) is still alive")
     }
@@ -82,7 +84,7 @@ final class CommandCancellationTests: XCTestCase {
         // under parallel test load cannot reach the deadline unrecorded.
         let (runner, _) = runnerStartingAtReadiness(pidFile)
         do {
-            _ = try await runner.run(exe, [], timeout: 1)
+            _ = try await runner.run(exe, [], timeout: 0.1)
             XCTFail("command outlived its timeout")
         } catch is ShellTimeoutError {}
         XCTAssertTrue(FileManager.default.fileExists(atPath: pidFile), "child never recorded its pid before the timeout")
@@ -102,9 +104,11 @@ final class CommandCancellationTests: XCTestCase {
     /// A child that traps TERM and exits 0 after the deadline still timed
     /// out: the deadline handler had to stop it.
     func testTimeoutIsReportedWhenChildTrapsTermAndExitsZero() async throws {
-        let exe = try script("trapper", "trap 'exit 0' TERM\nwhile :; do sleep 0.05; done")
+        let pidFile = file("trapper-pid")
+        let exe = try script("trapper", "trap 'exit 0' TERM\n\(publishPid(pidFile))\nwhile :; do sleep 0.02; done")
+        let (runner, _) = runnerStartingAtReadiness(pidFile)
         do {
-            let r = try await CancellableCommand().run(exe, [], timeout: 0.5)
+            let r = try await runner.run(exe, [], timeout: 0.1)
             XCTFail("deadline-stopped child reported as success with status \(r.status)")
         } catch is ShellTimeoutError {}
     }
@@ -147,8 +151,9 @@ final class CommandCancellationTests: XCTestCase {
     private func runnerStartingAtReadiness(_ pidFile: String) -> (runner: CancellableCommand, ready: Locked<Date?>) {
         let ready = Locked<Date?>(nil)
         let runner = CancellableCommand(beforeDeadline: {
-            for _ in 0..<1000 where !FileManager.default.fileExists(atPath: pidFile) {
-                try? await Task.sleep(for: .milliseconds(10))
+            let deadline = ContinuousClock.now + .seconds(10)
+            while !FileManager.default.fileExists(atPath: pidFile), ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(2))
             }
             ready.value = Date()
         })
@@ -164,12 +169,12 @@ final class CommandCancellationTests: XCTestCase {
         let (runner, ready) = runnerStartingAtReadiness(pidFile)
         var reported: UnfinishedCommand?
         do {
-            _ = try await runner.run(exe, [], timeout: 1, stop: .terminateOnly(grace: 0.5))
+            _ = try await runner.run(exe, [], timeout: 0.1, stop: .terminateOnly(grace: 0.15))
             XCTFail("a child that ignores TERM returned a result")
         } catch let error as CommandStillRunningError {
             reported = error.command
-            XCTAssertEqual(error.reason, .timeout(seconds: 1))
-            XCTAssertEqual(error.grace, 0.5)
+            XCTAssertEqual(error.reason, .timeout(seconds: 0.1))
+            XCTAssertEqual(error.grace, 0.15)
             XCTAssertTrue(error.localizedDescription.contains("left running"), error.localizedDescription)
         }
         let command = try XCTUnwrap(reported)
@@ -184,8 +189,8 @@ final class CommandCancellationTests: XCTestCase {
         }
         XCTAssertTrue(command.isRunning)
         XCTAssertNil(command.terminationStatus)
-        // Still alive well after the second a SIGKILL would have landed.
-        try await Task.sleep(for: .milliseconds(1500))
+        // Still alive well after the 1 s mark where default SIGKILL would have landed.
+        try await Task.sleep(for: .milliseconds(1200))
         XCTAssertTrue(isAlive(pid), "the child was killed")
         XCTAssertTrue(command.isRunning)
 
@@ -203,7 +208,7 @@ final class CommandCancellationTests: XCTestCase {
         let (exe, pidFile) = try sleeper()
         let (runner, _) = runnerStartingAtReadiness(pidFile)
         do {
-            _ = try await runner.run(exe, [], timeout: 1, stop: .terminateOnly(grace: 3))
+            _ = try await runner.run(exe, [], timeout: 0.1, stop: .terminateOnly(grace: 3))
             XCTFail("command outlived its timeout")
         } catch is ShellTimeoutError {}
         try await assertGone(try recordedPid(pidFile))
@@ -211,7 +216,7 @@ final class CommandCancellationTests: XCTestCase {
 
     func testCancelUnderTerminateOnlyReportsAChildThatIgnoresTermAsStillRunning() async throws {
         let (exe, pidFile) = try termIgnorer()
-        let task = Task { try await CancellableCommand().run(exe, [], timeout: 30, stop: .terminateOnly(grace: 0.3)) }
+        let task = Task { try await CancellableCommand().run(exe, [], timeout: 30, stop: .terminateOnly(grace: 0.1)) }
         try await waitForFile(pidFile)
         let pid = try recordedPid(pidFile)
         task.cancel()
@@ -250,7 +255,7 @@ final class CommandCancellationTests: XCTestCase {
         let (exe, pidFile) = try termIgnorer()
         let (runner, ready) = runnerStartingAtReadiness(pidFile)
         do {
-            _ = try await runner.run(exe, [], timeout: 1)
+            _ = try await runner.run(exe, [], timeout: 0.1)
             XCTFail("command outlived its timeout")
         } catch is ShellTimeoutError {}
         let readyAt = try XCTUnwrap(ready.value, "the deadline never started")
@@ -275,7 +280,7 @@ final class CommandCancellationTests: XCTestCase {
             _ = try await task.value
             XCTFail("cancelled command returned a result")
         } catch is CancellationError {}
-        try await Task.sleep(for: .milliseconds(300))
+        try await Task.sleep(for: .milliseconds(50))
         XCTAssertFalse(FileManager.default.fileExists(atPath: sentinel), "child was launched after cancellation")
     }
 }

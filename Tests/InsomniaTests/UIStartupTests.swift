@@ -67,12 +67,7 @@ final class UIStartupTests: XCTestCase {
     /// Spin the main actor until `condition` holds or `timeout` elapses.
     @MainActor
     private func waitUntil(_ timeout: TimeInterval = 2, _ condition: @MainActor () -> Bool) async -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if condition() { return true }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        return condition()
+        await InsomniaTests.waitUntil(timeout: timeout, condition)
     }
 
     // MARK: Success
@@ -599,12 +594,7 @@ final class PopoverStartupTests: XCTestCase {
     /// Spin the main actor until `condition` holds or `timeout` elapses.
     @MainActor
     private func waitUntil(_ timeout: TimeInterval = 2, _ condition: @MainActor () -> Bool) async -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if condition() { return true }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        return condition()
+        await InsomniaTests.waitUntil(timeout: timeout, condition)
     }
 
     // MARK: Success

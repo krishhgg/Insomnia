@@ -390,10 +390,7 @@ final class SessionScreenAwakeTests: XCTestCase {
 
         h.guardFake.stillRunning = []
         h.guardFake.exitStuckCommands()
-        let deadline = Date().addingTimeInterval(5)
-        while m.pendingEnd != nil, Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(20))
-        }
+        _ = await waitUntil(timeout: 5) { m.pendingEnd == nil }
         XCTAssertNil(m.pendingEnd, "the end owed for the stopped resume never ran")
     }
 

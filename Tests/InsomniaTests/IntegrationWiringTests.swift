@@ -128,6 +128,23 @@ final class IntegrationWiringTests: XCTestCase {
 
     private static let chrome = ThrottledBrowser(bundleId: "com.google.Chrome", name: "Chrome")
 
+    /// Runs `services.relaunchUnthrottled(target)` until the relaunch outcome
+    /// (problem line + notification or start-wait completion) has landed, then
+    /// cancels the post-outcome 2 s refresh sleep.
+    @MainActor
+    private func runRelaunch(
+        _ services: AppServices,
+        target: ThrottledBrowser = IntegrationWiringTests.chrome,
+        until landed: @MainActor () -> Bool
+    ) async {
+        let task = Task { await services.relaunchUnthrottled(target) }
+        let ok = await waitUntil(timeout: 10, landed)
+        XCTAssertTrue(ok, "relaunch outcome never landed")
+        await settleQueuedRequests()
+        services.cancelBrowserTasks()
+        await task.value
+    }
+
     /// Notifications can be off for Insomnia, so the reason a relaunch
     /// stopped short is also a warning line in the menu, built the way the
     /// status item builds it. Here the browser quit and `open` failed: the
@@ -148,7 +165,7 @@ final class IntegrationWiringTests: XCTestCase {
         )
         let source = LiveStatusSource(services: services)
 
-        await services.relaunchUnthrottled(Self.chrome)
+        await runRelaunch(services) { services.status.relaunchProblems["com.google.Chrome"] != nil }
 
         let reason = "Chrome quit but could not be relaunched: LSOpenURLsWithRole() failed with error -10810. Open it yourself."
         XCTAssertEqual(source.relaunchProblems, [reason])
@@ -208,7 +225,7 @@ final class IntegrationWiringTests: XCTestCase {
             locationPermission: LocationPermission(authorizationStatus: .notDetermined),
             browser: BrowserThrottle(readArgs: { _ in "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" }, processes: processes)
         )
-        await services.relaunchUnthrottled(Self.chrome)
+        await runRelaunch(services) { services.status.relaunchProblems["com.google.Chrome"] != nil }
         XCTAssertNotNil(services.status.relaunchProblems["com.google.Chrome"])
 
         processes.quits = true
@@ -222,7 +239,7 @@ final class IntegrationWiringTests: XCTestCase {
         processes.startWait = .appears
         processes.start(pid: 43)
         services.status.relaunchProblems["com.google.Chrome"] = "left by an earlier relaunch"
-        await services.relaunchUnthrottled(Self.chrome)
+        await runRelaunch(services) { processes.startWaits.count == 2 }
         XCTAssertEqual(services.status.relaunchProblems, [:])
         XCTAssertEqual(processes.launches.count, 2)
     }
@@ -244,9 +261,15 @@ final class IntegrationWiringTests: XCTestCase {
         await fulfillment(of: [processes.insideQuitWait], timeout: 60)
 
         processes.quits = true
-        await services.relaunchUnthrottled(Self.chrome)
+        let second = Task { await services.relaunchUnthrottled(Self.chrome) }
+        let launched = await waitUntil(timeout: 10) { processes.startWaits.count == 1 }
+        XCTAssertTrue(launched)
+        await settleQueuedRequests()
         processes.releaseQuit()
         await first.value
+        await settleQueuedRequests()
+        services.cancelBrowserTasks()
+        await second.value
 
         XCTAssertEqual(processes.launches.count, 1, "the second relaunch opened the browser")
         XCTAssertEqual(notifier.posts.map(\.body), [])
@@ -273,9 +296,15 @@ final class IntegrationWiringTests: XCTestCase {
 
         processes.quits = true
         processes.launchFailure = "boom"
-        await services.relaunchUnthrottled(ThrottledBrowser(bundleId: "com.brave.Browser", name: "Brave"))
+        let second = Task { await services.relaunchUnthrottled(ThrottledBrowser(bundleId: "com.brave.Browser", name: "Brave")) }
+        let bravePosted = await waitUntil(timeout: 10) { notifier.posts.count == 1 }
+        XCTAssertTrue(bravePosted)
         processes.releaseQuit()
+        let bothPosted = await waitUntil(timeout: 10) { notifier.posts.count == 2 }
+        XCTAssertTrue(bothPosted)
+        services.cancelBrowserTasks()
         await first.value
+        await second.value
 
         let brave = "Brave quit but could not be relaunched: boom. Open it yourself."
         let chrome = "Chrome did not quit within 10 s, so nothing was relaunched. It may still quit later. If it does, open it again yourself."
@@ -354,7 +383,7 @@ final class IntegrationWiringTests: XCTestCase {
         )
         services.status.browsers = [BrowserStatus(bundleId: "com.google.Chrome", name: "Chrome", pid: 42, unthrottled: false)]
 
-        await services.relaunchUnthrottled(Self.chrome)
+        await runRelaunch(services) { notifier.posts.count == 1 }
 
         XCTAssertEqual(notifier.posts.map(\.title), ["Browser not relaunched"])
         XCTAssertEqual(notifier.posts.map(\.body), ["Chrome did not quit within 10 s, so nothing was relaunched. It may still quit later. If it does, open it again yourself."])
@@ -416,7 +445,7 @@ final class IntegrationWiringTests: XCTestCase {
         services.status.browsers = [BrowserStatus(bundleId: "com.google.Chrome", name: "Chrome", pid: 42, unthrottled: false)]
         processes.duringQuit = { services.status.browsers = [] }
 
-        await services.relaunchUnthrottled(Self.chrome)
+        await runRelaunch(services) { notifier.posts.count == 1 }
 
         XCTAssertEqual(processes.quitRequests.count, 1, "the list was cleared during the quit wait")
         XCTAssertEqual(notifier.posts.map(\.body), ["Chrome did not quit within 10 s, so nothing was relaunched. It may still quit later. If it does, open it again yourself."])
@@ -534,7 +563,7 @@ final class IntegrationWiringTests: XCTestCase {
         )
         let source = LiveStatusSource(services: services)
 
-        await services.relaunchUnthrottled(Self.chrome)
+        await runRelaunch(services) { services.status.relaunchProblems["com.google.Chrome"] != nil }
 
         let reason = "Chrome quit but could not be relaunched: LSOpenURLsWithRole() failed with error -10810. Open it yourself."
         XCTAssertEqual(source.relaunchProblems, [reason])

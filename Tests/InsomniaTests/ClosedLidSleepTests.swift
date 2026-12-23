@@ -16,7 +16,7 @@ final class ClosedLidSleepTests: XCTestCase {
     private static let refused = FakeClosedLidSleep.Request(sleepDisabled: true, lockHeld: false)
 
     /// A session started with the lid open, then the lid closed.
-    private func sessionWithTheLidClosed(_ h: Harness, lockTimeout: TimeInterval = 0.3, retryDelay: TimeInterval = 60, confirmDelay: TimeInterval = 0) async -> SessionManager {
+    private func sessionWithTheLidClosed(_ h: Harness, lockTimeout: TimeInterval = 0.02, retryDelay: TimeInterval = 60, confirmDelay: TimeInterval = 0) async -> SessionManager {
         let m = h.makeManager(lockTimeout: lockTimeout, retryDelay: retryDelay, confirmDelay: confirmDelay)
         await m.start(duration: 3600)
         XCTAssertNotNil(m.session)
@@ -32,12 +32,9 @@ final class ClosedLidSleepTests: XCTestCase {
 
     /// The end that a command's exit runs again runs on the main actor
     /// after the fake child exits; poll for its effect.
-    private func waitUntil(_ what: String, _ condition: () -> Bool) async {
-        let deadline = Date().addingTimeInterval(5)
-        while !condition(), Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(20))
-        }
-        XCTAssertTrue(condition(), what)
+    private func waitUntil(_ what: String, _ condition: @MainActor () -> Bool) async {
+        let ok = await InsomniaTests.waitUntil(timeout: 5, condition)
+        XCTAssertTrue(ok, what)
     }
 
     /// The case from the bag: a critical thermal state with the lid closed
@@ -139,7 +136,7 @@ final class ClosedLidSleepTests: XCTestCase {
     /// is confirmed after the debounce, so a Mac in use at a desk is not
     /// put to sleep.
     func testADisplayThatDropsOutForAMomentAtTheEndAsksNothing() async {
-        let m = await sessionWithTheLidClosed(h, confirmDelay: 0.3)
+        let m = await sessionWithTheLidClosed(h, confirmDelay: 0.05)
         h.clamshell.atDesk = true
         h.clamshell.atDesk = false
 
@@ -157,7 +154,7 @@ final class ClosedLidSleepTests: XCTestCase {
     /// moment, then gone again when the confirmation reads, each outage
     /// shorter than the debounce. The display coming back drops the sleep.
     func testADisplayThatComesBackDuringTheConfirmationAsksNothing() async throws {
-        let m = await sessionWithTheLidClosed(h, confirmDelay: 0.4)
+        let m = await sessionWithTheLidClosed(h, confirmDelay: 0.05)
         h.clamshell.atDesk = true
         h.clamshell.atDesk = false
 
@@ -168,43 +165,43 @@ final class ClosedLidSleepTests: XCTestCase {
         h.displayCenter.post(name: LidObserver.displaysChanged, object: nil)
         h.clamshell.atDesk = false
         h.displayCenter.post(name: LidObserver.displaysChanged, object: nil)
-        try await Task.sleep(for: .milliseconds(800))
+        try await Task.sleep(for: .milliseconds(120))
         XCTAssertEqual(h.lidSleep.requests, [], "asked though the display came back during the confirmation")
         XCTAssertFalse(m.closedLidSleepOwed)
     }
 
     /// A display change with still no external display starts the
-    /// debounce over, so the ask waits for 2 s with no change.
+    /// debounce over, so the ask waits for the full debounce with no change.
     func testADisplayChangeDuringTheConfirmationStartsItOver() async throws {
-        let m = await sessionWithTheLidClosed(h, confirmDelay: 2)
+        let m = await sessionWithTheLidClosed(h, confirmDelay: 0.3)
 
         _ = await m.end(reason: .timer)
-        try await Task.sleep(for: .seconds(1))
+        try await Task.sleep(for: .milliseconds(150))
         h.displayCenter.post(name: LidObserver.displaysChanged, object: nil)
-        try await Task.sleep(for: .milliseconds(1500))
+        try await Task.sleep(for: .milliseconds(200))
 
         XCTAssertEqual(h.lidSleep.requests, [], "asked less than the debounce after a display change")
         XCTAssertTrue(m.closedLidSleepOwed)
-        await waitUntil("sleep is asked 2 s after the change") { h.lidSleep.requests == [Self.asked] }
+        await waitUntil("sleep is asked a debounce after the change") { h.lidSleep.requests == [Self.asked] }
     }
 
     /// The confirmation's timer has fired and the ask it queued waits for
     /// the main actor when a display change comes in: the change still
     /// starts the debounce over, and the queued ask does nothing.
     func testADisplayChangeAfterTheConfirmationFiresStartsItOver() async throws {
-        let m = await sessionWithTheLidClosed(h, confirmDelay: 1)
+        let m = await sessionWithTheLidClosed(h, confirmDelay: 0.15)
 
         _ = await m.end(reason: .timer)
         // Due just after the confirmation's timer. With the main thread
         // held past both, the run loop fires the two in one pass, so the
         // change comes in before the ask the confirmation queued runs.
         let center = h.displayCenter
-        let change = Timer(timeInterval: 1.05, repeats: false) { _ in
+        let change = Timer(timeInterval: 0.17, repeats: false) { _ in
             center.post(name: LidObserver.displaysChanged, object: nil)
         }
         RunLoop.main.add(change, forMode: .common)
-        holdTheMainThread(for: 1.2)
-        try await Task.sleep(for: .milliseconds(300))
+        holdTheMainThread(for: 0.22)
+        try await Task.sleep(for: .milliseconds(50))
 
         XCTAssertEqual(h.lidSleep.requests, [], "asked though the displays changed before the ask ran")
         XCTAssertTrue(m.closedLidSleepOwed)
@@ -214,7 +211,7 @@ final class ClosedLidSleepTests: XCTestCase {
     /// No external display at the end and still none after the debounce:
     /// the sleep is asked then.
     func testNoExternalDisplayThroughTheConfirmationAsksForSleep() async {
-        let m = await sessionWithTheLidClosed(h, confirmDelay: 0.1)
+        let m = await sessionWithTheLidClosed(h, confirmDelay: 0.04)
 
         let outcome = await m.end(reason: .thermalCritical)
 
@@ -227,13 +224,13 @@ final class ClosedLidSleepTests: XCTestCase {
     /// A display list that cannot be read is not taken as no display: the
     /// sleep waits for a read that succeeds.
     func testAnUnreadableDisplayListPostponesTheSleep() async throws {
-        let m = await sessionWithTheLidClosed(h, retryDelay: 0.05)
+        let m = await sessionWithTheLidClosed(h, retryDelay: 0.015)
         h.clamshell.displayListFails = true
 
         let outcome = await m.end(reason: .timer)
 
         XCTAssertEqual(outcome, .restored)
-        try await Task.sleep(for: .milliseconds(200))
+        try await Task.sleep(for: .milliseconds(60))
         XCTAssertEqual(h.lidSleep.requests, [], "asked without knowing whether the lid is closed at a desk")
         XCTAssertTrue(m.closedLidSleepOwed)
         h.clamshell.displayListFails = false
@@ -244,7 +241,7 @@ final class ClosedLidSleepTests: XCTestCase {
     /// A display list that never reads stops the asks at the refusal limit,
     /// so a quit no longer waits for them.
     func testADisplayListThatNeverReadsStopsAskingAtTheLimit() async {
-        let m = await sessionWithTheLidClosed(h, retryDelay: 0.01)
+        let m = await sessionWithTheLidClosed(h, retryDelay: 0.005)
         h.clamshell.displayListFails = true
 
         _ = await m.end(reason: .timer)
@@ -295,7 +292,7 @@ final class ClosedLidSleepTests: XCTestCase {
     /// the request. It is asked again until the recovery agent restores
     /// sleep, then once more, and no further.
     func testRefusedRequestAsksAgainOnceSleepIsRestored() async throws {
-        let m = await sessionWithTheLidClosed(h, retryDelay: 0.05)
+        let m = await sessionWithTheLidClosed(h, retryDelay: 0.015)
         h.guardFake.throwOn = ["disablesleep 0"]
 
         let outcome = await m.end(reason: .thermalCritical)
@@ -306,14 +303,14 @@ final class ClosedLidSleepTests: XCTestCase {
 
         h.guardFake.sleepDisabled = false
         await waitUntil("not asked again once sleep was restored") { h.lidSleep.requests.last == Self.asked }
-        try await Task.sleep(for: .milliseconds(200))
+        try await Task.sleep(for: .milliseconds(60))
         XCTAssertEqual(h.lidSleep.requests.filter { $0 != Self.refused }, [Self.asked])
     }
 
     /// A quit whose `disablesleep 0` fails again lets the recovery agent
     /// restore sleep, but only the app asks for the sleep, so it stays.
     func testQuitWaitsWhileTheSleepIsOwed() async throws {
-        let m = await sessionWithTheLidClosed(h, retryDelay: 0.05)
+        let m = await sessionWithTheLidClosed(h, retryDelay: 0.015)
         h.guardFake.throwOn = ["disablesleep 0"]
         _ = await m.end(reason: .thermalCritical)
 
@@ -334,7 +331,7 @@ final class ClosedLidSleepTests: XCTestCase {
     /// bounded number of refusals and a quit goes through. A restore that
     /// comes later asks nothing: the person may be using the Mac by then.
     func testSleepThatIsNeverRestoredIsGivenUpAndTheQuitGoes() async throws {
-        let m = await sessionWithTheLidClosed(h, retryDelay: 0.02)
+        let m = await sessionWithTheLidClosed(h, retryDelay: 0.005)
         h.guardFake.throwOn = ["disablesleep 0"]
         let limit = SessionManager.closedLidSleepRefusalLimit
 
@@ -347,7 +344,7 @@ final class ClosedLidSleepTests: XCTestCase {
 
         // Ten more retry intervals with sleep restored: nothing asks.
         h.guardFake.sleepDisabled = false
-        try await Task.sleep(for: .milliseconds(200))
+        try await Task.sleep(for: .milliseconds(60))
         XCTAssertEqual(h.lidSleep.requests.count, limit, "asked again after giving up")
 
         h.guardFake.sleepDisabled = true
@@ -362,7 +359,7 @@ final class ClosedLidSleepTests: XCTestCase {
     /// refusal: a command that runs for longer than the bound does not use
     /// it up, and the sleep is asked once the command exits.
     func testPostponedRequestsDoNotCountTowardTheBound() async throws {
-        let m = await sessionWithTheLidClosed(h, retryDelay: 0.02)
+        let m = await sessionWithTheLidClosed(h, retryDelay: 0.008)
         h.guardFake.throwOn = ["disablesleep 0"]
         _ = await m.end(reason: .thermalCritical)
         XCTAssertEqual(h.lidSleep.requests, [Self.refused])
@@ -372,7 +369,7 @@ final class ClosedLidSleepTests: XCTestCase {
         XCTAssertEqual(stuck, .privilegedCommandRunning(pid: 4242))
 
         // Over twice the bound's worth of retry intervals beside the command.
-        try await Task.sleep(for: .milliseconds(500))
+        try await Task.sleep(for: .milliseconds(200))
         XCTAssertTrue(m.closedLidSleepOwed, "postponed requests used up the bound")
         XCTAssertEqual(h.lidSleep.requests, [Self.refused], "asked for sleep beside a live sudo pmset")
 
@@ -386,7 +383,7 @@ final class ClosedLidSleepTests: XCTestCase {
     /// The bound belongs to one owed sleep. A later session's end that owes
     /// one is asked up to the bound again, whatever the last one used.
     func testANewOwedSleepStartsANewCount() async throws {
-        let m = await sessionWithTheLidClosed(h, retryDelay: 0.05)
+        let m = await sessionWithTheLidClosed(h, retryDelay: 0.008)
         let limit = SessionManager.closedLidSleepRefusalLimit
         h.guardFake.throwOn = ["disablesleep 0"]
         _ = await m.end(reason: .thermalCritical)
@@ -408,13 +405,13 @@ final class ClosedLidSleepTests: XCTestCase {
 
     /// Once the lid opens, a refused request is not asked again.
     func testOpeningTheLidStopsAskingAgain() async throws {
-        let m = await sessionWithTheLidClosed(h, retryDelay: 0.05)
+        let m = await sessionWithTheLidClosed(h, retryDelay: 0.015)
         h.guardFake.throwOn = ["disablesleep 0"]
         _ = await m.end(reason: .thermalCritical)
 
         h.clamshell.closed = false
         h.guardFake.sleepDisabled = false
-        try await Task.sleep(for: .milliseconds(300))
+        try await Task.sleep(for: .milliseconds(80))
 
         XCTAssertEqual(h.lidSleep.requests, [Self.refused], "asked an open Mac to sleep")
     }
@@ -424,7 +421,7 @@ final class ClosedLidSleepTests: XCTestCase {
     /// the close does not bring it back, so nothing asks once sleep is
     /// restored, and a quit no longer waits.
     func testOpeningAndClosingTheLidBetweenAsksDropsTheOwedSleep() async throws {
-        let m = await sessionWithTheLidClosed(h, retryDelay: 0.05)
+        let m = await sessionWithTheLidClosed(h, retryDelay: 0.015)
         h.guardFake.throwOn = ["disablesleep 0"]
         _ = await m.end(reason: .thermalCritical)
         XCTAssertEqual(h.lidSleep.requests, [Self.refused])
@@ -437,7 +434,7 @@ final class ClosedLidSleepTests: XCTestCase {
         XCTAssertFalse(m.closedLidSleepOwed, "the open did not drop the owed sleep")
         XCTAssertFalse(h.lidWatcher.running, "the lid is still watched with nothing owed")
         h.guardFake.sleepDisabled = false
-        try await Task.sleep(for: .milliseconds(300))
+        try await Task.sleep(for: .milliseconds(80))
         XCTAssertEqual(h.lidSleep.requests, [Self.refused], "put the Mac to sleep after the lid was opened")
 
         let quit = await m.end(reason: .quit)
@@ -560,7 +557,7 @@ final class ClosedLidSleepTests: XCTestCase {
     /// nothing, and no longer once the sleep is asked, given up or dropped
     /// by a start.
     func testTheLidIsWatchedOnlyWhileTheSleepIsOwed() async throws {
-        let m = await sessionWithTheLidClosed(h, retryDelay: 0.02)
+        let m = await sessionWithTheLidClosed(h, retryDelay: 0.005)
         XCTAssertFalse(h.lidWatcher.running, "watched during the session")
 
         _ = await m.end(reason: .timer)
@@ -592,7 +589,7 @@ final class ClosedLidSleepTests: XCTestCase {
     /// A start drops the owed sleep: the person wants the Mac awake. An
     /// end of that session asks nothing.
     func testStartDropsTheOwedSleep() async throws {
-        let m = await sessionWithTheLidClosed(h, retryDelay: 0.05)
+        let m = await sessionWithTheLidClosed(h, retryDelay: 0.015)
         h.guardFake.throwOn = ["disablesleep 0"]
         _ = await m.end(reason: .thermalCritical)
         h.guardFake.throwOn = []
@@ -600,7 +597,7 @@ final class ClosedLidSleepTests: XCTestCase {
         await m.start(duration: 3600)
         XCTAssertNotNil(m.session)
         let outcome = await m.end(reason: .user)
-        try await Task.sleep(for: .milliseconds(200))
+        try await Task.sleep(for: .milliseconds(60))
 
         XCTAssertEqual(outcome, .restored)
         XCTAssertEqual(h.lidSleep.requests, [Self.refused])
@@ -609,7 +606,7 @@ final class ClosedLidSleepTests: XCTestCase {
     /// A start refused for a busy lock changed nothing, so the owed sleep
     /// stays and is asked once sleep is restored.
     func testStartRefusedForTheLockKeepsTheOwedSleep() async throws {
-        let m = await sessionWithTheLidClosed(h, lockTimeout: 0.05, retryDelay: 0.05)
+        let m = await sessionWithTheLidClosed(h, lockTimeout: 0.02, retryDelay: 0.015)
         h.guardFake.throwOn = ["disablesleep 0"]
         _ = await m.end(reason: .thermalCritical)
         let other = try XCTUnwrap(try RecoveryLock(url: h.home.paths.recoveryLock).tryAcquire())
@@ -661,7 +658,7 @@ final class ClosedLidSleepTests: XCTestCase {
     /// A repeat never asks beside a live `sudo pmset`, even once sleep reads
     /// restored. The end that runs when the command exits asks.
     func testRepeatWaitsForALiveCommand() async throws {
-        let m = await sessionWithTheLidClosed(h, retryDelay: 0.05)
+        let m = await sessionWithTheLidClosed(h, retryDelay: 0.015)
         h.guardFake.throwOn = ["disablesleep 0"]
         _ = await m.end(reason: .thermalCritical)
         h.guardFake.throwOn = []
@@ -670,7 +667,7 @@ final class ClosedLidSleepTests: XCTestCase {
         XCTAssertEqual(stuck, .privilegedCommandRunning(pid: 4242))
 
         h.guardFake.sleepDisabled = false
-        try await Task.sleep(for: .milliseconds(300))
+        try await Task.sleep(for: .milliseconds(80))
         XCTAssertFalse(h.lidSleep.requests.contains(Self.asked), "asked for sleep beside a live sudo pmset")
 
         h.guardFake.stillRunning = []
@@ -683,7 +680,7 @@ final class ClosedLidSleepTests: XCTestCase {
     /// each retry runs the same end again, and a Mac woken since (for
     /// remote access, say) is not sent back to sleep by it.
     func testEndThatCannotRemoveTheSessionFileAsksOnceOverItsRetries() async throws {
-        let m = await sessionWithTheLidClosed(h, retryDelay: 0.05)
+        let m = await sessionWithTheLidClosed(h, retryDelay: 0.015)
         let file = h.home.paths.sessionFile.path
         try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: file)
         defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: file) }
@@ -776,7 +773,7 @@ final class ClosedLidSleepTests: XCTestCase {
     func testExpiredSessionAtLaunchAsksWhenTheReconcileRunsAgain() async throws {
         try seedExpiredSession(h)
         h.clamshell.closed = true
-        let m = h.makeManager(lockTimeout: 0.05, retryDelay: 0.05)
+        let m = h.makeManager(lockTimeout: 0.02, retryDelay: 0.015)
         let other = try XCTUnwrap(try RecoveryLock(url: h.home.paths.recoveryLock).tryAcquire())
 
         await m.reconcile()

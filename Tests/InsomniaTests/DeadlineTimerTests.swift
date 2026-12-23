@@ -29,12 +29,7 @@ final class DeadlineTimerTests: XCTestCase {
     }
 
     private func waitUntil(_ timeout: TimeInterval, _ condition: @MainActor () -> Bool) async -> Bool {
-        let end = Date().addingTimeInterval(timeout)
-        while Date() < end {
-            if condition() { return true }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        return condition()
+        await InsomniaTests.waitUntil(timeout: timeout, condition)
     }
 
     /// A live session loaded the way a launch loads it. With `held`, the

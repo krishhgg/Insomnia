@@ -25,12 +25,8 @@ private final class RunnerLog: @unchecked Sendable {
 }
 
 private func waitUntil(_ what: String, timeout: TimeInterval = 5, _ condition: @escaping @MainActor () -> Bool) async throws {
-    let deadline = Date().addingTimeInterval(timeout)
-    while Date() < deadline {
-        if await condition() { return }
-        try await Task.sleep(for: .milliseconds(10))
-    }
-    XCTFail("timed out waiting for \(what)")
+    let ok = await InsomniaTests.waitUntil(timeout: timeout, condition)
+    if !ok { XCTFail("timed out waiting for \(what)") }
 }
 
 /// A real AF_UNIX socket bound at `path`; closes and unlinks on deinit.
@@ -217,13 +213,13 @@ final class NetworkFailoverCancellationTests: XCTestCase {
         let n = try makeJoiningDriver(joiner: joiner)
         await n.simulate(satisfied: false)
         clock.advance(FailoverMachine.initialDelay)
-        n.fireTimer()
+        let joinTask = n.fireTimer()
         await joiner.gate.waitUntilStarted()
 
         n.stop()
         XCTAssertNil(n.retryTimer)
         await joiner.gate.open()
-        try await Task.sleep(for: .milliseconds(150))
+        await joinTask.value
 
         XCTAssertEqual(joiner.calls, 1)
         XCTAssertNil(n.retryTimer, "cancelled join re-armed the retry timer after stop()")
@@ -236,7 +232,7 @@ final class NetworkFailoverCancellationTests: XCTestCase {
         let n = try makeJoiningDriver(joiner: joiner)
         await n.simulate(satisfied: false)
         clock.advance(FailoverMachine.initialDelay)
-        n.fireTimer()
+        let joinTask = n.fireTimer()
         await joiner.gate.waitUntilStarted()
         n.stop()
 
@@ -244,7 +240,7 @@ final class NetworkFailoverCancellationTests: XCTestCase {
         await n.simulate(satisfied: false)
         let fresh = try XCTUnwrap(n.retryTimer, "new outage did not arm a retry")
         await joiner.gate.open()
-        try await Task.sleep(for: .milliseconds(150))
+        await joinTask.value
 
         XCTAssertTrue(n.retryTimer === fresh, "old session's outputs replaced the new session's retry timer")
         XCTAssertTrue(n.machine.inOutage)
@@ -354,69 +350,182 @@ private func waitForForeground(tmux: String, socket: String, pane: String, _ wha
                                file: StaticString = #filePath, line: UInt = #line,
                                until accept: (String) -> Bool) async throws -> String {
     var name = ""
-    for _ in 0..<250 {
+    let deadline = ContinuousClock.now + .seconds(5)
+    while ContinuousClock.now < deadline {
         let r = try await Shell.run(tmux, ["-L", socket, "display-message", "-p", "-t", pane, "-F", "#{pane_current_command}"], timeout: 5)
         name = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         if accept(name) { return name }
-        try await Task.sleep(for: .milliseconds(20))
+        try await Task.sleep(for: .milliseconds(5))
     }
     XCTFail("fixture: \(what) never reached the foreground of \(pane) (last: \(name))", file: file, line: line)
     return name
 }
 
+/// Manages one private tmux server shared across a test class, with a
+/// keepalive holder session so killing per-test sessions keeps the server warm.
+private final class SharedTmuxServer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tmux: String?
+    private var socket: String?
+    private var socketPath: String?
+    private var counter = 0
+
+    func nextSessionName() -> String {
+        lock.withLock {
+            counter += 1
+            return "nudge-\(counter)"
+        }
+    }
+
+    func ensureStarted(tmux: String) async throws -> String {
+        if let existing = lock.withLock({ socket }) { return existing }
+        let name = "insomnia-test-\(getpid())-\(UInt32.random(in: 0...UInt32.max))"
+        let start = try await Shell.run(
+            tmux,
+            ["-f", "/dev/null", "-L", name, "new-session", "-d", "-s", "keepalive", "-x", "80", "-y", "24", "exec sleep 300",
+             ";", "display-message", "-p", "#{socket_path}"],
+            timeout: 5
+        )
+        guard start.succeeded else {
+            throw NSError(
+                domain: "SharedTmuxServer",
+                code: Int(start.status),
+                userInfo: [NSLocalizedDescriptionKey: "failed to start shared tmux server: \(start.stderr)"]
+            )
+        }
+        let path = start.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        lock.withLock {
+            self.tmux = tmux
+            self.socket = name
+            self.socketPath = path.isEmpty ? nil : path
+        }
+        return name
+    }
+
+    func shutdown() {
+        let state = lock.withLock { () -> (tmux: String, socket: String, socketPath: String?)? in
+            guard let t = tmux, let s = socket else { return nil }
+            let p = socketPath
+            tmux = nil
+            socket = nil
+            socketPath = nil
+            return (t, s, p)
+        }
+        guard let state else { return }
+        let kill = Process()
+        kill.executableURL = URL(fileURLWithPath: state.tmux)
+        kill.arguments = ["-L", state.socket, "kill-server"]
+        kill.standardOutput = FileHandle.nullDevice
+        kill.standardError = FileHandle.nullDevice
+        let exit = ProcessExit(kill)
+        if (try? kill.run()) != nil { exit.wait() }
+        if let path = state.socketPath, !path.isEmpty {
+            try? FileManager.default.removeItem(atPath: path)
+        }
+    }
+}
+
+/// Sends a unique sentinel line + Enter to a `cat` pane and waits for both its
+/// tty echo and `cat`'s output, providing a strict FIFO barrier so any keys
+/// sent earlier (with or without Enter) are guaranteed visible in the returned
+/// buffer. Fails the test if the sentinel is not acknowledged.
+private func flushTmuxCatSentinel(
+    tmux: String,
+    socket: String,
+    pane: String,
+    file: StaticString = #filePath,
+    line: UInt = #line
+) async throws -> String {
+    let token = "INSOMNIA-SENTINEL-\(UUID().uuidString)"
+    let send = try await Shell.run(
+        tmux,
+        ["-f", "/dev/null", "-L", socket, "send-keys", "-t", pane, "-l", token, ";", "send-keys", "-t", pane, "Enter"],
+        timeout: 5
+    )
+    XCTAssertTrue(send.succeeded, send.stderr, file: file, line: line)
+    var seen = ""
+    var acknowledged = false
+    let deadline = ContinuousClock.now + .seconds(5)
+    while ContinuousClock.now < deadline {
+        seen = try await Shell.run(tmux, ["-f", "/dev/null", "-L", socket, "capture-pane", "-p", "-t", pane], timeout: 5).stdout
+        if seen.split(whereSeparator: \.isNewline).filter({ $0.contains(token) }).count >= 2 {
+            acknowledged = true
+            break
+        }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertTrue(acknowledged, "fixture: sentinel never echoed back in \(pane):\n\(seen)", file: file, line: line)
+    return seen
+}
+
 final class TmuxLiveRunnerTests: XCTestCase {
+    private static let sharedServer = SharedTmuxServer()
     private var tmux: String!
     private var socket: String!
+    private var session: String!
+    private var sessionCreated = false
+
+    override class func tearDown() {
+        sharedServer.shutdown()
+        super.tearDown()
+    }
 
     override func setUpWithError() throws {
         guard let found = Shell.locate(TmuxNudge.candidates) else {
             throw XCTSkip("tmux is not installed")
         }
         tmux = found
-        socket = "insomnia-test-\(getpid())-\(UInt32.random(in: 0...UInt32.max))"
+        session = Self.sharedServer.nextSessionName()
+        sessionCreated = false
     }
 
     override func tearDown() async throws {
-        if let tmux, let socket {
-            // tmux does not unlink its socket file on kill-server.
-            let path = try? await Shell.run(tmux, ["-L", socket, "display-message", "-p", "#{socket_path}"], timeout: 5)
-            _ = try? await Shell.run(tmux, ["-L", socket, "kill-server"], timeout: 5)
-            if let p = path?.stdout.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
-                try? FileManager.default.removeItem(atPath: p)
-            }
+        if sessionCreated, let tmux, let socket, let session {
+            _ = try? await Shell.run(tmux, ["-L", socket, "kill-session", "-t", session], timeout: 5)
         }
     }
 
+    private var target: String { "\(session!):0.0" }
+
     /// `-f /dev/null` keeps the fixture off the contributor's `~/.tmux.conf`.
     /// With `base-index 1` or `pane-base-index 1` set there, the session is
-    /// `nudge:1.1` and every `nudge:0.0` target below stops existing.
+    /// `<session>:1.1` and every `<session>:0.0` target below stops existing.
     private func tmuxRun(_ args: [String]) async throws -> ShellResult {
         try await Shell.run(tmux, ["-f", "/dev/null", "-L", socket] + args, timeout: 5)
     }
 
     /// One pane running `command`, marked for nudges unless `marked` is
-    /// false. Returns once `program` is in the pane's foreground; nil for a
-    /// command that leaves a shell there.
-    private func startPane(command: String, program: String? = "cat", marked: Bool = true) async throws {
-        let r = try await tmuxRun(["new-session", "-d", "-s", "nudge", "-x", "80", "-y", "24", command])
+    /// false. Returns the pane's tmux id once `program` is in the pane's
+    /// foreground; nil `program` for a command that leaves a shell there.
+    @discardableResult
+    private func startPane(command: String, program: String? = "cat", marked: Bool = true) async throws -> String {
+        socket = try await Self.sharedServer.ensureStarted(tmux: tmux)
+        var args: [String] = ["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", session!, "-x", "80", "-y", "24", command]
+        if marked {
+            args += [";", "set-option", "-p", "-t", target, TmuxNudge.markOption, "on"]
+        }
+        sessionCreated = true
+        let r = try await tmuxRun(args)
         XCTAssertTrue(r.succeeded, r.stderr)
+        let paneId = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         if let program {
             try await waitForProgram(program) { $0 == program }
         }
-        if marked {
-            let m = try await tmuxRun(["set-option", "-p", "-t", "nudge:0.0", TmuxNudge.markOption, "on"])
-            XCTAssertTrue(m.succeeded, m.stderr)
-        }
+        return paneId
     }
 
     private func capture() async throws -> String {
-        try await tmuxRun(["capture-pane", "-p", "-t", "nudge:0.0"]).stdout
+        try await tmuxRun(["capture-pane", "-p", "-t", target]).stdout
+    }
+
+    private func flushCatSentinel(file: StaticString = #filePath, line: UInt = #line) async throws -> String {
+        try await flushTmuxCatSentinel(tmux: tmux, socket: socket, pane: target, file: file, line: line)
     }
 
     @discardableResult
     private func waitForProgram(_ what: String, file: StaticString = #filePath, line: UInt = #line,
                                 until accept: (String) -> Bool) async throws -> String {
-        try await waitForForeground(tmux: tmux, socket: socket, pane: "nudge:0.0", what, file: file, line: line, until: accept)
+        try await waitForForeground(tmux: tmux, socket: socket, pane: target, what, file: file, line: line, until: accept)
     }
 
     /// Lines in the pane that read exactly `continue`, polled until there are
@@ -424,20 +533,21 @@ final class TmuxLiveRunnerTests: XCTestCase {
     private func continueLines(atLeast: Int) async throws -> (count: Int, seen: String) {
         var seen = ""
         var lines = 0
-        for _ in 0..<100 {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deadline {
             seen = try await capture()
             lines = seen.split(whereSeparator: \.isNewline).filter { $0 == "continue" }.count
             if lines >= atLeast { break }
-            try await Task.sleep(for: .milliseconds(20))
+            try await Task.sleep(for: .milliseconds(5))
         }
         return (lines, seen)
     }
 
     func testLivePaneReceivesContinueAndEnterWhenEnterIsOn() async throws {
-        try await startPane(command: "cat")
+        try await startPane(command: "exec cat")
         let run = TmuxNudge.makeLiveRunner(socketName: socket, shells: testShells)
 
-        let accepted = try await run("nudge:0.0", true)
+        let accepted = try await run(target, true)
 
         XCTAssertTrue(accepted)
         // The pty echoes the typed line and `cat` prints it back once Enter
@@ -462,18 +572,17 @@ final class TmuxLiveRunnerTests: XCTestCase {
         try await startPane(command: "exec cat > '\(quoted)'")
         let run = TmuxNudge.makeLiveRunner(socketName: socket, shells: testShells)
 
-        let accepted = try await run("nudge:0.0", false)
+        let accepted = try await run(target, false)
 
         XCTAssertTrue(accepted)
-        let marker = try await tmuxRun(["send-keys", "-t", "nudge:0.0", "-l", "X"])
-        XCTAssertTrue(marker.succeeded, marker.stderr)
-        let enter = try await tmuxRun(["send-keys", "-t", "nudge:0.0", "Enter"])
-        XCTAssertTrue(enter.succeeded, enter.stderr)
+        let send = try await tmuxRun(["send-keys", "-t", target, "-l", "X", ";", "send-keys", "-t", target, "Enter"])
+        XCTAssertTrue(send.succeeded, send.stderr)
         var text = ""
-        for _ in 0..<250 {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
             text = (try? String(contentsOf: received, encoding: .utf8)) ?? ""
             if text.hasSuffix("X\n") { break }
-            try await Task.sleep(for: .milliseconds(20))
+            try await Task.sleep(for: .milliseconds(5))
         }
         XCTAssertEqual(text, "continueX\n", "the pane did not get exactly `continue` with no Enter")
     }
@@ -485,43 +594,51 @@ final class TmuxLiveRunnerTests: XCTestCase {
     func testUnmarkedPaneIsSkipped() async throws {
         let home = TempHome()
         defer { home.destroy() }
-        try await startPane(command: "cat", marked: false)
+        let paneId = try await startPane(command: "exec cat", marked: false)
         let nudge = TmuxNudge(run: TmuxNudge.makeLiveRunner(socketName: socket, shells: testShells))
 
-        let count = await nudge.nudge(targets: ["nudge:0.0"], pressEnter: true)
+        let count = await nudge.nudge(targets: [target], pressEnter: true)
 
         XCTAssertEqual(count, 0, "nudge reported success for an unmarked pane")
-        try await Task.sleep(for: .milliseconds(200))
-        let seen = try await capture()
+        let seen = try await flushCatSentinel()
         XCTAssertFalse(seen.contains("continue"), seen)
         let log = try String(contentsOf: home.paths.logFile, encoding: .utf8)
-        let lines = log.split(whereSeparator: \.isNewline).filter { $0.contains("nudge:0.0") }
+        let lines = log.split(whereSeparator: \.isNewline).filter { $0.contains(target) }
         XCTAssertEqual(lines.count, 1, log)
-        XCTAssertTrue(lines.first?.contains("[info] insomnia: tmux nudge to nudge:0.0 skipped: pane %0 is not marked for nudges; mark it with: tmux set-option -p -t %0 @insomnia-nudge on") ?? false, log)
+        XCTAssertTrue(lines.first?.contains("[info] insomnia: tmux nudge to \(target) skipped: pane \(paneId) is not marked for nudges; mark it with: tmux set-option -p -t \(paneId) @insomnia-nudge on") ?? false, log)
         XCTAssertFalse(log.contains("[error]"), log)
     }
 
     /// A server that goes away between the state read and the mark read
     /// makes show-options fail. That is tmux's error, logged as one, and not
-    /// an unmarked pane.
+    /// an unmarked pane. Uses its own isolated tmux server so killing it
+    /// leaves the shared server intact.
     func testFailedMarkLookupIsAnErrorNotASkip() async throws {
         let home = TempHome()
         defer { home.destroy() }
-        try await startPane(command: "cat")
-        // tearDown cannot ask a dead server for its socket file.
-        let socketPath = try await tmuxRun(["display-message", "-p", "#{socket_path}"]).stdout
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        defer { if !socketPath.isEmpty { try? FileManager.default.removeItem(atPath: socketPath) } }
         let tmux = self.tmux!
-        let socket = self.socket!
+        let isolatedSocket = "insomnia-test-\(getpid())-\(UInt32.random(in: 0...UInt32.max))"
+        let start = try await Shell.run(
+            tmux,
+            ["-f", "/dev/null", "-L", isolatedSocket, "new-session", "-d", "-s", "nudge", "-x", "80", "-y", "24", "exec cat",
+             ";", "set-option", "-p", "-t", "nudge:0.0", TmuxNudge.markOption, "on",
+             ";", "display-message", "-p", "#{socket_path}"],
+            timeout: 5
+        )
+        XCTAssertTrue(start.succeeded, start.stderr)
+        let socketPath = start.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        defer {
+            if !socketPath.isEmpty { try? FileManager.default.removeItem(atPath: socketPath) }
+        }
+        try await waitForForeground(tmux: tmux, socket: isolatedSocket, pane: "nudge:0.0", "cat") { $0 == "cat" }
         let launches = RunnerLog()
         let command = CancellableCommand(beforeLaunch: {
             // Second launch is the mark read: stop the server first.
             if launches.nextCall() == 2 {
-                _ = try? await Shell.run(tmux, ["-L", socket, "kill-server"], timeout: 5)
+                _ = try? await Shell.run(tmux, ["-L", isolatedSocket, "kill-server"], timeout: 5)
             }
         })
-        let nudge = TmuxNudge(run: TmuxNudge.makeLiveRunner(socketName: socket, shells: testShells, command: command))
+        let nudge = TmuxNudge(run: TmuxNudge.makeLiveRunner(socketName: isolatedSocket, shells: testShells, command: command))
 
         let count = await nudge.nudge(targets: ["nudge:0.0"], pressEnter: true)
 
@@ -537,18 +654,17 @@ final class TmuxLiveRunnerTests: XCTestCase {
     /// set, ` on `, and the runner must not trim it into `on` and send keys
     /// that could submit whatever is already typed in that pane.
     func testPaddedMarkIsNotAMark() async throws {
-        try await startPane(command: "cat", marked: false)
-        let padded = try await tmuxRun(["set-option", "-p", "-t", "nudge:0.0", TmuxNudge.markOption, " on "])
+        try await startPane(command: "exec cat", marked: false)
+        let padded = try await tmuxRun(["set-option", "-p", "-t", target, TmuxNudge.markOption, " on ",
+                                        ";", "show-options", "-qpv", "-t", target, TmuxNudge.markOption])
         XCTAssertTrue(padded.succeeded, padded.stderr)
-        let shown = try await tmuxRun(["show-options", "-qpv", "-t", "nudge:0.0", TmuxNudge.markOption])
-        XCTAssertEqual(shown.stdout, " on \n", "fixture: tmux should show the padded value as set")
+        XCTAssertEqual(padded.stdout, " on \n", "fixture: tmux should show the padded value as set")
         let run = TmuxNudge.makeLiveRunner(socketName: socket, shells: testShells)
 
-        let accepted = try await run("nudge:0.0", true)
+        let accepted = try await run(target, true)
 
         XCTAssertFalse(accepted, "a padded value was accepted as the pane mark")
-        try await Task.sleep(for: .milliseconds(200))
-        let seen = try await capture()
+        let seen = try await flushCatSentinel()
         XCTAssertFalse(seen.contains("continue"), seen)
     }
 
@@ -556,39 +672,38 @@ final class TmuxLiveRunnerTests: XCTestCase {
     /// session (what `set-option` does without `-p`) is visible to a format
     /// lookup but is not a mark.
     func testSessionScopedOptionIsNotAMark() async throws {
-        try await startPane(command: "cat", marked: false)
-        let s = try await tmuxRun(["set-option", "-t", "nudge", TmuxNudge.markOption, "on"])
+        try await startPane(command: "exec cat", marked: false)
+        let s = try await tmuxRun(["set-option", "-t", session, TmuxNudge.markOption, "on",
+                                   ";", "display-message", "-p", "-t", target, "-F", "#{\(TmuxNudge.markOption)}"])
         XCTAssertTrue(s.succeeded, s.stderr)
-        let inherited = try await tmuxRun(["display-message", "-p", "-t", "nudge:0.0", "-F", "#{\(TmuxNudge.markOption)}"])
-        XCTAssertEqual(inherited.stdout, "on\n", "fixture: the session option should be visible to a format lookup")
+        XCTAssertEqual(s.stdout, "on\n", "fixture: the session option should be visible to a format lookup")
         let run = TmuxNudge.makeLiveRunner(socketName: socket, shells: testShells)
 
-        let accepted = try await run("nudge:0.0", true)
+        let accepted = try await run(target, true)
 
         XCTAssertFalse(accepted, "a session-scoped option was accepted as a pane mark")
-        try await Task.sleep(for: .milliseconds(200))
-        let seen = try await capture()
+        let seen = try await flushCatSentinel()
         XCTAssertFalse(seen.contains("continue"), seen)
     }
 
     /// The mark is read before every send, so removing it stops the next
     /// nudge even though the target is still configured.
     func testMarkIsReadFreshBeforeEachSend() async throws {
-        try await startPane(command: "cat")
+        try await startPane(command: "exec cat")
         let run = TmuxNudge.makeLiveRunner(socketName: socket, shells: testShells)
-        let before = try await run("nudge:0.0", true)
+        let before = try await run(target, true)
         XCTAssertTrue(before, "fixture: the marked pane should accept the first nudge")
         let first = try await continueLines(atLeast: 2)
         XCTAssertEqual(first.count, 2, first.seen)
-        let unset = try await tmuxRun(["set-option", "-p", "-u", "-t", "nudge:0.0", TmuxNudge.markOption])
+        let unset = try await tmuxRun(["set-option", "-p", "-u", "-t", target, TmuxNudge.markOption])
         XCTAssertTrue(unset.succeeded, unset.stderr)
 
-        let accepted = try await run("nudge:0.0", true)
+        let accepted = try await run(target, true)
 
         XCTAssertFalse(accepted, "nudged a pane whose mark had been removed")
-        try await Task.sleep(for: .milliseconds(200))
-        let after = try await continueLines(atLeast: 2)
-        XCTAssertEqual(after.count, 2, "keys were sent after the mark was removed: \(after.seen)")
+        let seen = try await flushCatSentinel()
+        let occurrences = seen.components(separatedBy: "continue").count - 1
+        XCTAssertEqual(occurrences, 2, "keys were sent after the mark was removed: \(seen)")
     }
 
     /// The mark stays on the pane after the program it was set for exits.
@@ -596,47 +711,80 @@ final class TmuxLiveRunnerTests: XCTestCase {
     /// and, with Enter on, run as a command. The same pane takes the nudge
     /// while a program runs under the shell, and none once it has exited.
     func testPaneBackAtItsShellIsSkipped() async throws {
-        try await startPane(command: "exec /bin/sh", program: nil)
+        let promptMarker = "INSOMNIA-PROMPT>"
+        try await startPane(command: "env PS1='\(promptMarker) ' /bin/sh", program: nil)
+        var ready = ""
+        let startupDeadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < startupDeadline {
+            ready = try await capture()
+            if ready.contains(promptMarker) { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(ready.contains(promptMarker), "fixture: shell prompt never appeared: \(ready)")
+        let promptsBefore = ready.components(separatedBy: promptMarker).count - 1
         let run = TmuxNudge.makeLiveRunner(socketName: socket, shells: testShells)
 
-        let start = try await tmuxRun(["send-keys", "-t", "nudge:0.0", "cat", "Enter"])
+        let start = try await tmuxRun(["send-keys", "-t", target, "cat", "Enter"])
         XCTAssertTrue(start.succeeded, start.stderr)
         try await waitForProgram("cat") { $0 == "cat" }
-        let acceptedByProgram = try await run("nudge:0.0", true)
+        let acceptedByProgram = try await run(target, true)
         XCTAssertTrue(acceptedByProgram)
         let (lines, seen) = try await continueLines(atLeast: 2)
         XCTAssertEqual(lines, 2, seen)
 
-        let end = try await tmuxRun(["send-keys", "-t", "nudge:0.0", "C-d"])
+        let end = try await tmuxRun(["send-keys", "-t", target, "C-d"])
         XCTAssertTrue(end.succeeded, end.stderr)
         try await waitForProgram("the shell") { !$0.isEmpty && $0 != "cat" }
-        try await Task.sleep(for: .milliseconds(100))
-        let prompt = try await capture()
+        var prompt = ""
+        let promptDeadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < promptDeadline {
+            prompt = try await capture()
+            if prompt.components(separatedBy: promptMarker).count - 1 > promptsBefore { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertGreaterThan(
+            prompt.components(separatedBy: promptMarker).count - 1,
+            promptsBefore,
+            "fixture: shell prompt never returned after cat exited: \(prompt)"
+        )
 
-        let acceptedByShell = try await run("nudge:0.0", true)
+        let acceptedByShell = try await run(target, true)
 
         XCTAssertFalse(acceptedByShell, "nudge reported success for a pane at its shell prompt")
-        try await Task.sleep(for: .milliseconds(200))
-        let after = try await capture()
-        XCTAssertEqual(after, prompt, "keys reached the shell")
+        let token = "INSOMNIA-SHELL-SENTINEL-\(UUID().uuidString)"
+        let marker = try await tmuxRun(["send-keys", "-t", target, "-l", "# \(token)", ";", "send-keys", "-t", target, "Enter"])
+        XCTAssertTrue(marker.succeeded, marker.stderr)
+        var after = ""
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            after = try await capture()
+            if after.contains(token) { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(after.contains(token), "fixture: shell sentinel never appeared: \(after)")
+        let beforeMarker = after.components(separatedBy: "# \(token)").first ?? after
+        XCTAssertEqual(
+            beforeMarker.trimmingCharacters(in: .whitespacesAndNewlines),
+            prompt.trimmingCharacters(in: .whitespacesAndNewlines),
+            "keys reached the shell: \(after)"
+        )
     }
 
     /// `select-pane -d` turns pane input off: tmux then accepts `send-keys`
     /// with exit 0 and silently drops the keys, so only the state check can
     /// tell the caller the nudge did not happen.
     func testInputOffPaneIsSkipped() async throws {
-        try await startPane(command: "cat")
-        let off = try await tmuxRun(["select-pane", "-d", "-t", "nudge:0.0"])
+        try await startPane(command: "exec cat")
+        let off = try await tmuxRun(["select-pane", "-d", "-t", target])
         XCTAssertTrue(off.succeeded, off.stderr)
         let run = TmuxNudge.makeLiveRunner(socketName: socket, shells: testShells)
 
-        let accepted = try await run("nudge:0.0", true)
+        let accepted = try await run(target, true)
 
         XCTAssertFalse(accepted, "nudge reported success for a pane that cannot receive input")
-        let on = try await tmuxRun(["select-pane", "-e", "-t", "nudge:0.0"])
+        let on = try await tmuxRun(["select-pane", "-e", "-t", target])
         XCTAssertTrue(on.succeeded, on.stderr)
-        try await Task.sleep(for: .milliseconds(100))
-        let seen = try await capture()
+        let seen = try await flushCatSentinel()
         XCTAssertFalse(seen.contains("continue"), seen)
     }
 
@@ -646,26 +794,26 @@ final class TmuxLiveRunnerTests: XCTestCase {
     /// server with it) before remain-on-exit is on; Enter then ends it.
     func testDeadPaneIsSkipped() async throws {
         try await startPane(command: "read _", program: nil)
-        let keep = try await tmuxRun(["set-option", "-t", "nudge", "remain-on-exit", "on"])
-        XCTAssertTrue(keep.succeeded, keep.stderr)
-        let end = try await tmuxRun(["send-keys", "-t", "nudge:0.0", "Enter"])
-        XCTAssertTrue(end.succeeded, end.stderr)
+        let prep = try await tmuxRun(["set-option", "-t", session, "remain-on-exit", "on",
+                                      ";", "send-keys", "-t", target, "Enter"])
+        XCTAssertTrue(prep.succeeded, prep.stderr)
         var dead = false
-        for _ in 0..<250 {
-            let flags = try await tmuxRun(["display-message", "-p", "-t", "nudge:0.0", "-F", "#{pane_dead}"])
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            let flags = try await tmuxRun(["display-message", "-p", "-t", target, "-F", "#{pane_dead}"])
             if flags.stdout.hasPrefix("1") { dead = true; break }
-            try await Task.sleep(for: .milliseconds(20))
+            try await Task.sleep(for: .milliseconds(5))
         }
         XCTAssertTrue(dead, "fixture pane never died")
         let run = TmuxNudge.makeLiveRunner(socketName: socket, shells: testShells)
 
-        let accepted = try await run("nudge:0.0", true)
+        let accepted = try await run(target, true)
 
         XCTAssertFalse(accepted, "nudge reported success for a dead pane")
     }
 
     func testMissingTargetIsSkipped() async throws {
-        try await startPane(command: "cat")
+        try await startPane(command: "exec cat")
         let run = TmuxNudge.makeLiveRunner(socketName: socket, shells: testShells)
         let accepted = try await run("elsewhere:0.0", true)
         XCTAssertFalse(accepted)
@@ -677,12 +825,13 @@ final class TmuxLiveRunnerTests: XCTestCase {
     /// waited, which is what `NetworkFailover.stop()` does to a recovery
     /// in flight: it must throw before issuing any tmux command.
     func testCancelledTaskSendsNothing() async throws {
-        try await startPane(command: "cat")
+        try await startPane(command: "exec cat")
         let run = TmuxNudge.makeLiveRunner(socketName: socket, shells: testShells)
         let gate = AsyncGate()
+        let pane = target
         let task = Task { () throws -> Bool in
             await gate.wait()
-            return try await run("nudge:0.0", true)
+            return try await run(pane, true)
         }
         await gate.waitUntilStarted()
         task.cancel()
@@ -691,8 +840,7 @@ final class TmuxLiveRunnerTests: XCTestCase {
             let accepted = try await task.value
             XCTFail("cancelled runner issued its command (accepted=\(accepted))")
         } catch is CancellationError {}
-        try await Task.sleep(for: .milliseconds(200))
-        let seen = try await capture()
+        let seen = try await flushCatSentinel()
         XCTAssertFalse(seen.contains("continue"), seen)
     }
 }
@@ -700,30 +848,35 @@ final class TmuxLiveRunnerTests: XCTestCase {
 // MARK: - TmuxNudge live runner: target aliases and the check-to-send window
 
 final class TmuxTargetResolutionTests: XCTestCase {
+    private static let sharedServer = SharedTmuxServer()
     private var tmux: String!
     private var socket: String!
+    private var session: String!
+    private var sessionCreated = false
+
+    override class func tearDown() {
+        sharedServer.shutdown()
+        super.tearDown()
+    }
 
     override func setUpWithError() throws {
         guard let found = Shell.locate(TmuxNudge.candidates) else {
             throw XCTSkip("tmux is not installed")
         }
         tmux = found
-        socket = "insomnia-test-\(getpid())-\(UInt32.random(in: 0...UInt32.max))"
+        session = Self.sharedServer.nextSessionName()
+        sessionCreated = false
     }
 
     override func tearDown() async throws {
-        if let tmux, let socket {
-            let path = try? await Shell.run(tmux, ["-L", socket, "display-message", "-p", "#{socket_path}"], timeout: 5)
-            _ = try? await Shell.run(tmux, ["-L", socket, "kill-server"], timeout: 5)
-            if let p = path?.stdout.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
-                try? FileManager.default.removeItem(atPath: p)
-            }
+        if sessionCreated, let tmux, let socket, let session {
+            _ = try? await Shell.run(tmux, ["-L", socket, "kill-session", "-t", session], timeout: 5)
         }
     }
 
     /// `-f /dev/null` keeps the fixture off the contributor's `~/.tmux.conf`.
     /// With `base-index 1` or `pane-base-index 1` set there, the session is
-    /// `nudge:1.1` and every `nudge:0.0` target below stops existing.
+    /// `<session>:1.1` and every `<session>:0.0` target below stops existing.
     private func tmuxRun(_ args: [String]) async throws -> ShellResult {
         try await Shell.run(tmux, ["-f", "/dev/null", "-L", socket] + args, timeout: 5)
     }
@@ -733,26 +886,42 @@ final class TmuxTargetResolutionTests: XCTestCase {
         return seen.split(whereSeparator: \.isNewline).filter { $0 == "continue" }.count
     }
 
-    /// Two `cat` panes in one window; the second (`%1`) is active.
-    private func startSplitWindow() async throws {
-        let r = try await tmuxRun(["new-session", "-d", "-s", "nudge", "-x", "80", "-y", "24", "cat"])
-        XCTAssertTrue(r.succeeded, r.stderr)
-        let split = try await tmuxRun(["split-window", "-t", "nudge:0", "cat"])
-        XCTAssertTrue(split.succeeded, split.stderr)
-        let panes = try await tmuxRun(["list-panes", "-t", "nudge:0", "-F", "#{pane_id} #{pane_active}"])
-        XCTAssertEqual(panes.stdout, "%0 0\n%1 1\n")
-        for pane in ["%0", "%1"] {
-            try await waitForForeground(tmux: tmux, socket: socket, pane: pane, "cat") { $0 == "cat" }
-            let m = try await tmuxRun(["set-option", "-p", "-t", pane, TmuxNudge.markOption, "on"])
-            XCTAssertTrue(m.succeeded, m.stderr)
+    /// Two `cat` panes in one window; the second is active.
+    private func startSplitWindow() async throws -> (inactive: String, active: String) {
+        socket = try await Self.sharedServer.ensureStarted(tmux: tmux)
+        sessionCreated = true
+        let setup = try await tmuxRun([
+            "new-session", "-d", "-s", session, "-x", "80", "-y", "24", "exec cat",
+            ";", "split-window", "-t", "\(session!):0", "exec cat",
+            ";", "list-panes", "-t", "\(session!):0", "-F", "#{pane_id} #{pane_active}",
+        ])
+        guard setup.succeeded else {
+            XCTFail(setup.stderr)
+            throw NSError(domain: "TmuxTargetResolutionTests", code: 1, userInfo: [NSLocalizedDescriptionKey: setup.stderr])
         }
+        let rows = setup.stdout.split(whereSeparator: \.isNewline).map { $0.split(separator: " ").map(String.init) }
+        guard rows.count == 2, rows.allSatisfy({ $0.count >= 2 }), rows.map({ $0[1] }) == ["0", "1"] else {
+            XCTFail("unexpected list-panes output: \(setup.stdout)")
+            throw NSError(domain: "TmuxTargetResolutionTests", code: 2, userInfo: [NSLocalizedDescriptionKey: setup.stdout])
+        }
+        let inactive = rows[0][0]
+        let active = rows[1][0]
+        for pane in [inactive, active] {
+            try await waitForForeground(tmux: tmux, socket: socket, pane: pane, "cat") { $0 == "cat" }
+        }
+        let mark = try await tmuxRun([
+            "set-option", "-p", "-t", inactive, TmuxNudge.markOption, "on",
+            ";", "set-option", "-p", "-t", active, TmuxNudge.markOption, "on",
+        ])
+        XCTAssertTrue(mark.succeeded, mark.stderr)
+        return (inactive, active)
     }
 
     /// A window alias resolves to whichever pane is active *when tmux looks*.
     /// The active pane is switched between the state read and the send: the
     /// keys must land in the pane whose state was checked, not the alias.
     func testKeysGoToTheCheckedPaneWhenActivePaneChanges() async throws {
-        try await startSplitWindow()
+        let (inactive, active) = try await startSplitWindow()
         let tmux = self.tmux!
         let socket = self.socket!
         let launches = RunnerLog()
@@ -760,33 +929,39 @@ final class TmuxTargetResolutionTests: XCTestCase {
             // Third launch is the send (state read, mark read, send): flip
             // the window's active pane first.
             if launches.nextCall() == 3 {
-                _ = try? await Shell.run(tmux, ["-L", socket, "select-pane", "-t", "%0"], timeout: 5)
+                _ = try? await Shell.run(tmux, ["-L", socket, "select-pane", "-t", inactive], timeout: 5)
             }
         })
         let run = TmuxNudge.makeLiveRunner(socketName: socket, shells: testShells, command: command)
 
-        let accepted = try await run("nudge:0", true)
+        let accepted = try await run("\(session!):0", true)
 
         XCTAssertTrue(accepted)
         var checked = 0
-        for _ in 0..<100 {
-            checked = try await continueLines(in: "%1")
+        let deadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deadline {
+            checked = try await continueLines(in: active)
             if checked >= 2 { break }
-            try await Task.sleep(for: .milliseconds(20))
+            try await Task.sleep(for: .milliseconds(5))
         }
-        let other = try await continueLines(in: "%0")
-        XCTAssertEqual(checked, 2, "checked pane %1 did not receive continue + Enter")
-        XCTAssertEqual(other, 0, "unchecked pane %0 received the keystrokes")
+        let other = try await continueLines(in: inactive)
+        XCTAssertEqual(checked, 2, "checked pane \(active) did not receive continue + Enter")
+        XCTAssertEqual(other, 0, "unchecked pane \(inactive) received the keystrokes")
     }
 
     /// Cancellation that lands after the state read but before the send is
     /// queued must stop the send from ever launching.
     func testCancellationBetweenCheckAndSendSendsNothing() async throws {
-        let r = try await tmuxRun(["new-session", "-d", "-s", "nudge", "-x", "80", "-y", "24", "cat"])
+        socket = try await Self.sharedServer.ensureStarted(tmux: tmux)
+        let target = "\(session!):0.0"
+        sessionCreated = true
+        let r = try await tmuxRun([
+            "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", session, "-x", "80", "-y", "24", "exec cat",
+            ";", "set-option", "-p", "-t", target, TmuxNudge.markOption, "on",
+        ])
         XCTAssertTrue(r.succeeded, r.stderr)
-        try await waitForForeground(tmux: tmux, socket: socket, pane: "nudge:0.0", "cat") { $0 == "cat" }
-        let m = try await tmuxRun(["set-option", "-p", "-t", "nudge:0.0", TmuxNudge.markOption, "on"])
-        XCTAssertTrue(m.succeeded, m.stderr)
+        let paneId = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        try await waitForForeground(tmux: tmux, socket: socket, pane: target, "cat") { $0 == "cat" }
         let gate = AsyncGate()
         let launches = RunnerLog()
         let command = CancellableCommand(beforeLaunch: {
@@ -794,7 +969,7 @@ final class TmuxTargetResolutionTests: XCTestCase {
             if launches.nextCall() == 3 { await gate.wait() }
         })
         let run = TmuxNudge.makeLiveRunner(socketName: socket, shells: testShells, command: command)
-        let task = Task { try await run("nudge:0.0", true) }
+        let task = Task { try await run(target, true) }
         await gate.waitUntilStarted()
         task.cancel()
         await gate.open()
@@ -802,9 +977,8 @@ final class TmuxTargetResolutionTests: XCTestCase {
             let accepted = try await task.value
             XCTFail("send launched after cancellation (accepted=\(accepted))")
         } catch is CancellationError {}
-        try await Task.sleep(for: .milliseconds(300))
-        let lines = try await continueLines(in: "%0")
-        XCTAssertEqual(lines, 0, "keys were sent by a cancelled runner")
+        let seen = try await flushTmuxCatSentinel(tmux: tmux, socket: socket, pane: paneId)
+        XCTAssertFalse(seen.contains("continue"), "keys were sent by a cancelled runner: \(seen)")
     }
 }
 

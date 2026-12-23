@@ -475,7 +475,7 @@ final class RecoverySafetyTests: XCTestCase {
     /// A locked end is retried in process once the lock frees, so a quit
     /// that was refused does not leave a live session with nobody ending it.
     func testLockedEndIsRetriedInProcessOnceTheLockFrees() async throws {
-        let m = h.makeManager(retryDelay: 0.3)
+        let m = h.makeManager(retryDelay: 0.02)
         await m.start(duration: 3600)
         let held = try XCTUnwrap(try RecoveryLock(url: h.home.paths.recoveryLock).tryAcquire())
         let locked = await m.end(reason: .quit)
@@ -486,9 +486,7 @@ final class RecoverySafetyTests: XCTestCase {
         // Wait for the retried end to finish, not for it to start: `isActive`
         // goes false at the top of the end, before `disablesleep 0` and the
         // journal write. Clearing `pendingEnd` is the end's last step.
-        for _ in 0..<1000 where m.pendingEnd != nil {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        _ = await waitUntil(timeout: 10) { m.pendingEnd == nil }
         XCTAssertNil(m.pendingEnd, "pending end was never retried")
         XCTAssertFalse(m.isActive)
         XCTAssertEqual(h.guardFake.calls, ["disablesleep 1", "disablesleep 0"])

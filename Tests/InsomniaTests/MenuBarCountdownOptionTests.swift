@@ -183,10 +183,7 @@ final class MenuBarCountdownOptionTests: XCTestCase {
         controller.model.pendingCountdown = nil
 
         await manager.start(duration: 3600)
-        let deadline = Date().addingTimeInterval(2)
-        while controller.model.phase != .running, Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        _ = await waitUntil { controller.model.phase == .running }
         XCTAssertEqual(controller.model.phase, .running)
         XCTAssertEqual(measuredWidth(), idleWidth, "no countdown and no end ring")
 

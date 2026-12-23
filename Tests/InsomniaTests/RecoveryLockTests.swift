@@ -29,7 +29,7 @@ final class RecoveryLockTests: XCTestCase {
         defer { held.release() }
         let started = ContinuousClock.now
         do {
-            _ = try await lock.acquire(timeout: 0.2)
+            _ = try await lock.acquire(timeout: 0.05, pollEvery: .milliseconds(5))
             XCTFail("acquired a lock another holder had")
         } catch let error as RecoveryLockError {
             guard case .busy = error else { return XCTFail("\(error)") }
@@ -40,10 +40,10 @@ final class RecoveryLockTests: XCTestCase {
     func testAcquireSucceedsOnceTheHolderReleases() async throws {
         let held = try XCTUnwrap(try lock.tryAcquire())
         Task.detached {
-            try? await Task.sleep(for: .milliseconds(150))
+            try? await Task.sleep(for: .milliseconds(25))
             held.release()
         }
-        let mine = try await lock.acquire(timeout: 3)
+        let mine = try await lock.acquire(timeout: 3, pollEvery: .milliseconds(5))
         mine.release()
     }
 
@@ -67,7 +67,7 @@ final class RecoveryLockTests: XCTestCase {
         defer { holder.terminate() }
         let deadline = Date().addingTimeInterval(5)
         while !FileManager.default.fileExists(atPath: ready.path), Date() < deadline {
-            try await Task.sleep(for: .milliseconds(20))
+            try await Task.sleep(for: .milliseconds(5))
         }
         XCTAssertTrue(FileManager.default.fileExists(atPath: ready.path), "lockf holder never started")
 

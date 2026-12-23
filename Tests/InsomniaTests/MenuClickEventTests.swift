@@ -112,7 +112,9 @@ final class MenuClickEventTests: XCTestCase {
         window.isReleasedWhenClosed = false
         window.contentView = host
         window.orderFrontRegardless()
-        try? await Task.sleep(for: .seconds(0.5))
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+        await settleQueuedRequests()
         return window
     }
 
@@ -128,7 +130,9 @@ final class MenuClickEventTests: XCTestCase {
             )!
             NSApp.sendEvent(event)
         }
-        try? await Task.sleep(for: .seconds(0.2))
+        rig.window.layoutIfNeeded()
+        rig.host.layoutSubtreeIfNeeded()
+        await settleQueuedRequests()
     }
 
     @MainActor
@@ -204,14 +208,20 @@ final class MenuClickEventTests: XCTestCase {
             // Held past the hold's 0.6 s during a session.
             var rig = await makeRig(osMajorVersion: os, mode: .minimal)
             await rig.manager.start(duration: 3600)
-            try? await Task.sleep(for: .seconds(0.3))
+            let running = await eventually { rig.controller.model.phase == .running }
+            XCTAssertTrue(running, "macOS \(os), held")
+            rig.window.layoutIfNeeded()
+            rig.host.layoutSubtreeIfNeeded()
+            await settleQueuedRequests()
             rig.counts.leftDown = true
             await click(.leftMouseDown, os >= 27 ? .leftMouseUp : nil, rig)
             await click(.rightMouseDown, nil, rig)
             try? await Task.sleep(for: .seconds(1))
             rig.counts.leftDown = false
             if os < 27 { await click(.leftMouseUp, nil, rig) }
-            try? await Task.sleep(for: .seconds(0.2))
+            let heldReleased = await eventually { rig.window.mouseEvents.contains(.leftMouseUp) }
+            XCTAssertTrue(heldReleased, "macOS \(os), held")
+            await settleQueuedRequests()
             XCTAssertEqual(rig.counts.menus, 1, "macOS \(os), held")
             XCTAssertEqual(rig.counts.holds, 0, "macOS \(os), held")
             XCTAssertEqual(rig.counts.taps, 0, "macOS \(os), held")
@@ -227,6 +237,8 @@ final class MenuClickEventTests: XCTestCase {
             post(.rightMouseDown, rig)
             rig.counts.leftDown = false
             if os < 27 { post(.leftMouseUp, rig) }
+            let earlyReleased = await eventually { rig.window.mouseEvents.contains(.leftMouseUp) }
+            XCTAssertTrue(earlyReleased, "macOS \(os), released")
             try? await Task.sleep(for: .seconds(1))
             await settleQueuedRequests()
             XCTAssertEqual(rig.counts.menus, 1, "macOS \(os), released")
@@ -595,16 +607,13 @@ final class MenuClickEventTests: XCTestCase {
             context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseUp || type == .rightMouseUp ? 0 : 1
         )!
         NSApp.sendEvent(event)
-        try? await Task.sleep(for: .seconds(0.2))
+        rig.window.layoutIfNeeded()
+        rig.host.layoutSubtreeIfNeeded()
+        await settleQueuedRequests()
     }
 
     @MainActor
     private func eventually(_ condition: @MainActor () -> Bool) async -> Bool {
-        let deadline = Date().addingTimeInterval(2)
-        while Date() < deadline {
-            if condition() { return true }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        return condition()
+        await waitUntil(timeout: 2, condition)
     }
 }

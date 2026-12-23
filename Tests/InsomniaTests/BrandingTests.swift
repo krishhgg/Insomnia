@@ -696,13 +696,30 @@ struct IconPixels {
     /// Pixels where any channel of the two images differs by more than `tolerance` (0 to 255).
     func differences(from other: IconPixels, tolerance: Int) -> Int {
         precondition(width == other.width && height == other.height)
-        var n = 0
-        for i in stride(from: 0, to: data.count, by: 4) {
-            for c in 0..<4 where abs(Int(data[i + c]) - Int(other.data[i + c])) > tolerance {
-                n += 1
-                break
+        let pixelCount = width * height
+        guard pixelCount > 0 else { return 0 }
+        return data.withUnsafeBytes { lhsRaw in
+            other.data.withUnsafeBytes { rhsRaw in
+                let lhs = lhsRaw.bindMemory(to: UInt32.self).baseAddress!
+                let rhs = rhsRaw.bindMemory(to: UInt32.self).baseAddress!
+                var n = 0
+                var i = 0
+                while i < pixelCount {
+                    let a = lhs[i]
+                    let b = rhs[i]
+                    if a != b {
+                        let d0 = abs(Int(a & 0xFF) - Int(b & 0xFF))
+                        let d1 = abs(Int((a >> 8) & 0xFF) - Int((b >> 8) & 0xFF))
+                        let d2 = abs(Int((a >> 16) & 0xFF) - Int((b >> 16) & 0xFF))
+                        let d3 = abs(Int((a >> 24) & 0xFF) - Int((b >> 24) & 0xFF))
+                        if d0 > tolerance || d1 > tolerance || d2 > tolerance || d3 > tolerance {
+                            n += 1
+                        }
+                    }
+                    i += 1
+                }
+                return n
             }
         }
-        return n
     }
 }
