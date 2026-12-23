@@ -145,11 +145,14 @@ final class SettingsTests: XCTestCase {
         let h = Harness()
         defer { h.home.destroy() }
         let manager = h.makeManager()
-        let titles = try popUpTitles(manager)
+        let titles = try popUpTitles(in: settingsWindow(manager))
         let style = try XCTUnwrap(titles.firstIndex(of: "Pills"), "\(titles)")
-        let endFloor = try XCTUnwrap(titles.firstIndex(of: "\(manager.config.endFloor)%"), "\(titles)")
+        let endFloorTitle = "\(manager.config.endFloor.formatted())%"
+        let endFloor = try XCTUnwrap(titles.firstIndex(of: endFloorTitle), "\(titles)")
         XCTAssertGreaterThan(style, endFloor, "\(titles)")
-        XCTAssertEqual(titles[style + 1], SettingsView.lengthLabel(manager.config.defaultPreset), "\(titles)")
+        XCTAssertEqual(
+            titles.dropFirst(style + 1).first, SettingsView.lengthLabel(manager.config.defaultPreset),
+            "Expected the preset menu after Pills in \(titles)")
     }
 
     /// Every Minimal click adds the default length, so Minimal types it in
@@ -159,10 +162,26 @@ final class SettingsTests: XCTestCase {
         defer { h.home.destroy() }
         let manager = h.makeManager()
         manager.config.menuBarMode = .minimal
-        let titles = try popUpTitles(manager)
+        manager.config.defaultPreset = 90 * 60
+        let window = settingsWindow(manager)
+        let titles = try popUpTitles(in: window)
         let style = try XCTUnwrap(titles.firstIndex(of: "Minimal"), "\(titles)")
         XCTAssertFalse(titles.contains(SettingsView.lengthLabel(manager.config.defaultPreset)), "\(titles)")
-        XCTAssertEqual(titles[style + 1], manager.config.defaultFocusField.placeholder, "\(titles)")
+        XCTAssertEqual(
+            titles.dropFirst(style + 1).first, manager.config.defaultFocusField.placeholder,
+            "Expected the default field menu after Minimal in \(titles)")
+
+        let content = try XCTUnwrap(window.contentView)
+        let field = try XCTUnwrap(
+            controls(NSTextField.self, in: content).first { $0.isEditable && $0.stringValue == "1h 30m" },
+            "Missing editable default session length")
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        editor.selectAll(nil)
+        editor.insertText("1h25m", replacementRange: editor.selectedRange())
+        editor.insertNewline(nil)
+        XCTAssertEqual(manager.config.defaultPreset, 85 * 60)
+        XCTAssertEqual(try h.store.loadConfig()?.defaultPreset, 85 * 60)
     }
 
     /// Each style has a name and one line on what it does, short enough
@@ -194,35 +213,67 @@ final class SettingsTests: XCTestCase {
         XCTAssertTrue(SettingsView.oneClickDescription(.minimal).contains("does nothing in Minimal"))
     }
 
-    /// The titles of the Settings window's menus, top to bottom. On macOS 27
-    /// SwiftUI draws a form's pickers itself, with no NSPopUpButton and no
-    /// Accessibility element to read in the test process, so the tests that
-    /// need the titles skip there. They still run on macOS 26.
-    private func popUpTitles(_ manager: SessionManager) throws -> [String] {
+    private func settingsWindow(_ manager: SessionManager) -> NSWindow {
         let loginItem = LoginItem(
             service: FakeLoginItemService(status: .notRegistered), install: "test",
             activity: NotificationCenter())
-        let window = SettingsWindow {
-            SettingsView(
-                manager: manager, secrets: InMemoryHotspotSecretStore(),
-                locationPermission: LocationPermission(authorizationStatus: .notDetermined),
-                loginItem: loginItem, releases: ReleaseChecker())
-        }.make()
+        let settings = SettingsView(
+            manager: manager, secrets: InMemoryHotspotSecretStore(),
+            locationPermission: LocationPermission(authorizationStatus: .notDetermined),
+            loginItem: loginItem, releases: ReleaseChecker())
+        let window: NSWindow
+        if #available(macOS 27, *) {
+            // Enable accessibility only for this offscreen form.
+            let host = NSHostingController(rootView: settings.environment(\.accessibilityEnabled, true))
+            window = NSWindow(contentViewController: host)
+        } else {
+            window = SettingsWindow { settings }.make()
+        }
         // Tall enough for every row, so none is left out of the layout.
         window.setContentSize(NSSize(width: 490, height: 3000))
         window.layoutIfNeeded()
-        var popUps: [NSPopUpButton] = []
-        func collect(_ view: NSView) {
-            if let popUp = view as? NSPopUpButton { popUps.append(popUp) }
-            view.subviews.forEach(collect)
+        return window
+    }
+
+    private func controls<T: NSControl>(_ type: T.Type, in view: NSView) -> [T] {
+        if let control = view as? T { return [control] }
+        return view.subviews.flatMap { controls(type, in: $0) }
+    }
+
+    /// The selected menu titles in screen order. macOS 26 uses AppKit
+    /// pop-ups. On macOS 27 SwiftUI draws the pickers itself.
+    private func popUpTitles(in window: NSWindow) throws -> [String] {
+        let content = try XCTUnwrap(window.contentView)
+        if #available(macOS 27, *) {
+            return try swiftUIPopUpTitles(in: content)
         }
-        collect(try XCTUnwrap(window.contentView))
-        if popUps.isEmpty, ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 {
-            throw XCTSkip("SwiftUI on macOS 27 draws the form's pickers without NSPopUpButton")
-        }
-        return popUps
+        return controls(NSPopUpButton.self, in: content)
             .sorted { $0.convert($0.bounds, to: nil).maxY > $1.convert($1.bounds, to: nil).maxY }
             .map(\.title)
+    }
+
+    /// The scroll view lists only AppKit children. Hit testing down the
+    /// middle of the form finds the SwiftUI groups between their labels
+    /// and controls. Each group lists its pickers, even the narrow ones.
+    private func swiftUIPopUpTitles(in content: NSView) throws -> [String] {
+        let frame = content.accessibilityFrame()
+        var seen = Set<NSRect>()
+        var menus: [(y: CGFloat, title: String)] = []
+        for y in stride(from: frame.minY, to: frame.maxY, by: 8) {
+            let point = NSPoint(x: frame.midX, y: y)
+            guard let group = content.accessibilityHitTest(point) as AnyObject?,
+                  group.accessibilityRole?() == .group,
+                  let groupFrame = group.accessibilityFrame?(),
+                  seen.insert(groupFrame).inserted else { continue }
+            for child in group.accessibilityChildren?() ?? [] {
+                let element = child as AnyObject
+                guard element.accessibilityRole?() == .popUpButton else { continue }
+                let value: Any? = element.accessibilityValue?()
+                let bounds = try XCTUnwrap(element.accessibilityFrame?())
+                menus.append((bounds.maxY, try XCTUnwrap(value as? String)))
+            }
+        }
+        return menus.sorted { $0.y > $1.y }.map(\.title)
     }
 
     /// Session lengths read as words. The test passes an English locale, so
