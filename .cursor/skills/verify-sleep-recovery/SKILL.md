@@ -18,12 +18,12 @@ From the repo root, with Java 21 on PATH, run the same command as the
 .github/scripts/check-sleep-recovery.sh
 ```
 
-The script downloads TLA+ tools v1.8.0 with curl. For offline use, set
+The script downloads TLA+ tools v1.7.4 with curl. For offline use, set
 `TLA2TOOLS_JAR` to a local copy of that release's `tla2tools.jar`. The script
 checks the SHA-256 with `shasum` either way and runs TLC in a temporary directory.
 
 On macOS 26 or later with Swift 6.2 or later, also run the lock tests.
-Both macOS CI jobs run them in the full suite.
+Hosted macOS CI runs them in the full suite.
 
 ```sh
 swift test --jobs 2 --filter PrivilegedCommandLockTests

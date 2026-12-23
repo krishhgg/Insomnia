@@ -5,8 +5,10 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cp "$(dirname "$0")"/../../Tests/RecoveryModel/SleepRecovery.{tla,cfg} "$work/"
 
-version=1.8.0
-digest=b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7
+# Stay on 1.7.4. Upstream replaces the v1.8.0 jar on every push to master,
+# so its checksum changes under the same URL.
+version=1.7.4
+digest=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
 if [[ -n ${TLA2TOOLS_JAR:-} ]]; then
   cp "$TLA2TOOLS_JAR" "$work/tla2tools.jar"
 else
