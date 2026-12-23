@@ -846,8 +846,10 @@ final class UIStatusTests: XCTestCase {
         let manager: SessionManager
         let probe: WidthProbe
         let controller: StatusItemController
+        private let readReduceMotion: @MainActor () -> Bool
 
-        init() {
+        init(readReduceMotion: @escaping @MainActor () -> Bool = { Motion.reduceMotion }) {
+            self.readReduceMotion = readReduceMotion
             _ = NSApplication.shared
             h = Harness()
             manager = h.makeManager()
@@ -857,7 +859,8 @@ final class UIStatusTests: XCTestCase {
                 manager: manager,
                 status: PlaceholderStatus(),
                 showSettings: {},
-                makeWidthWriter: { apply in probe.make(apply: apply) }
+                makeWidthWriter: { apply in probe.make(apply: apply) },
+                readReduceMotion: readReduceMotion
             )
             self.controller = controller
             probe.isFolding = { [weak controller] in controller?.model.pillsCollapsing ?? false }
@@ -885,17 +888,43 @@ final class UIStatusTests: XCTestCase {
             return max(StatusItemController.makeHostingView(root).fittingSize.width.rounded(.up), 24)
         }
 
-        /// Let the layout report and the pills stagger in.
-        func settleOpen() async {
-            try? await Task.sleep(for: .milliseconds(300))
+        var lastPillDelay: TimeInterval {
+            let count = DurationInput.Field.allCases.count
+            return Motion.staggerDelay(index: count - 1, count: count, reversed: false, reduceMotion: readReduceMotion())
         }
 
-        /// Wait out a close: the fold's stagger and settle, then the
-        /// layout's own report of the landed width has time to arrive.
+        var foldDuration: TimeInterval {
+            lastPillDelay + Motion.retractSettle(reduceMotion: readReduceMotion())
+        }
+
+        /// The focus timer and the layout's width report can arrive in either order.
+        func settleOpen() async {
+            let deadline = Date().addingTimeInterval(2)
+            while (!model.focusVisible || probe.slotsAtWrite.last != true), Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertTrue(model.focusVisible)
+            XCTAssertEqual(probe.slotsAtWrite.last, true, "the status item has room for the pills")
+        }
+
+        /// A cancelled fold must still be harmless past its original landing.
+        func waitOutCancelledFold() async {
+            let deadline = Date().addingTimeInterval(foldDuration + (model.widthMotion?.settleDuration ?? 0))
+            while model.slotsPresent, Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertTrue(model.slotsPresent, "the cancelled fold must not remove the slots")
+        }
+
         func settleClose() async {
-            let landed = Int((Motion.staggerDelay(index: 2, count: 3, reversed: false) + Motion.retractSettle()) * 1000) + 250
-            try? await Task.sleep(for: .milliseconds(landed))
-            try? await Task.sleep(for: .milliseconds(100))
+            let deadline = Date().addingTimeInterval(2)
+            while model.slotsPresent, Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            let target = widthWithoutSlots(phase: model.phase)
+            while probe.applied.last != target, Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
         }
     }
 
@@ -905,11 +934,10 @@ final class UIStatusTests: XCTestCase {
     /// does not come back for a session that is already over.
     @MainActor
     func testCollapseReadsTheSessionWhenTheSlotsLeaveNotWhenThePillsStartFolding() async throws {
-        try XCTSkipIf(Motion.reduceMotion, "needs a non-zero pill stagger")
-        let lab = Lab()
+        let lab = Lab(readReduceMotion: { false })
         defer { lab.tearDown() }
         await lab.manager.start(duration: 3600)
-        try? await Task.sleep(for: .milliseconds(200))
+        _ = await waitUntil { lab.model.phase == .running }
         XCTAssertEqual(lab.model.phase, .running)
         lab.controller.expand(mode: .extend)
         await lab.settleOpen()
@@ -918,7 +946,7 @@ final class UIStatusTests: XCTestCase {
         XCTAssertTrue(lab.model.pillsCollapsing)
         // The session ends while the pills are still folding.
         await lab.manager.end(reason: .user)
-        try? await Task.sleep(for: .milliseconds(50))
+        _ = await waitUntil { lab.model.phase == .entering(.start) }
         XCTAssertTrue(lab.model.slotsPresent, "still closing")
         XCTAssertEqual(lab.model.phase, .entering(.start), "the ended session turns the extend pills into start pills")
 
@@ -939,6 +967,43 @@ final class UIStatusTests: XCTestCase {
         return condition()
     }
 
+    @MainActor
+    private func waitForLastPillToRetract(_ controller: StatusItemController) async {
+        let retracted = await waitUntil { controller.model.visiblePills == 0 }
+        XCTAssertTrue(retracted)
+        XCTAssertTrue(controller.model.pillsCollapsing)
+    }
+
+    @MainActor
+    func testTurningOnReduceMotionBeforeCollapseRetractsPillsTogetherAndReleasesWidthAtLanding() async throws {
+        @MainActor final class Preference { var reduceMotion = false }
+        let preference = Preference()
+        let lab = Lab(readReduceMotion: { preference.reduceMotion })
+        defer { lab.tearDown() }
+        let motion = try XCTUnwrap(lab.model.widthMotion)
+        let idleWidth = lab.controller.widthTarget
+        lab.controller.expand(mode: .start)
+        await lab.settleOpen()
+        XCTAssertEqual(lab.model.visiblePills, DurationInput.Field.allCases.count)
+        XCTAssertGreaterThan(motion.reservedWidth, idleWidth)
+
+        preference.reduceMotion = true
+        lab.controller.collapse()
+        // All three zero-delay steps should precede the next main queue block.
+        let remaining = await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume(returning: lab.model.visiblePills) }
+        }
+        XCTAssertEqual(remaining, 0)
+        XCTAssertTrue(lab.model.slotsPresent, "the slots stay through the fade")
+
+        let landed = await waitUntil { lab.controller.widthTarget == idleWidth }
+        XCTAssertTrue(landed)
+        XCTAssertFalse(lab.model.slotsPresent)
+        XCTAssertEqual(motion.displayedWidth, idleWidth)
+        XCTAssertEqual(motion.reservedWidth, idleWidth, "no reservation for a return animation")
+        XCTAssertEqual(lab.probe.applied.last, idleWidth)
+    }
+
     /// Opening puts the three slots in the layout before any pill shows
     /// (one relayout, one write); closing folds the pills with their
     /// stagger over an unchanged width and the slots leave once the last
@@ -947,8 +1012,7 @@ final class UIStatusTests: XCTestCase {
     /// still visible.
     @MainActor
     func testSlotsArriveOnOpenAndLeaveWithTheLastPill() async throws {
-        try XCTSkipIf(Motion.reduceMotion, "needs a non-zero pill stagger")
-        let lab = Lab()
+        let lab = Lab(readReduceMotion: { false })
         defer { lab.tearDown() }
         let controller = lab.controller
 
@@ -969,7 +1033,7 @@ final class UIStatusTests: XCTestCase {
         let written = lab.probe.applied.count
         // The pills have all started retracting, but the last one is still
         // fading: the slots must stay until it has settled.
-        try? await Task.sleep(for: .milliseconds(120))
+        await waitForLastPillToRetract(controller)
         XCTAssertEqual(controller.model.visiblePills, 0)
         XCTAssertTrue(controller.model.slotsPresent, "the bar must not snap under a pill that is still visible")
         XCTAssertEqual(controller.widthTarget, pillsWidth)
@@ -1067,8 +1131,7 @@ final class UIStatusTests: XCTestCase {
     /// step that takes the slots out.
     @MainActor
     func testAOneWriteCollapseFoldsThePillsAndEndsWithTheSlots() async throws {
-        try XCTSkipIf(Motion.reduceMotion, "needs a non-zero pill stagger")
-        let lab = Lab()
+        let lab = Lab(readReduceMotion: { false })
         defer { lab.tearDown() }
         let controller = lab.controller
 
@@ -1086,21 +1149,20 @@ final class UIStatusTests: XCTestCase {
         XCTAssertEqual(controller.model.phase, .entering(.start))
 
         // Every pill has started leaving; the last one's curve is running.
-        try? await Task.sleep(for: .milliseconds(120))
+        await waitForLastPillToRetract(controller)
         XCTAssertEqual(controller.model.visiblePills, 0)
         XCTAssertTrue(controller.model.pillsCollapsing)
         XCTAssertTrue(controller.model.slotsPresent, "the slots hold the layout for the whole collapse")
 
         // Poll for the slots leaving: the flag must be down in that same step.
-        let lastStep = Motion.staggerDelay(index: 2, count: 3, reversed: false)
-        let deadline = began.addingTimeInterval(lastStep + Motion.retractSettle() + 0.5)
+        let deadline = began.addingTimeInterval(lab.foldDuration + 0.5)
         while controller.model.slotsPresent, Date() < deadline {
             XCTAssertTrue(controller.model.pillsCollapsing, "still folding while the slots are up")
             try? await Task.sleep(for: .milliseconds(5))
         }
         XCTAssertFalse(controller.model.slotsPresent)
         XCTAssertFalse(controller.model.pillsCollapsing, "cleared with the slots")
-        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(began), lastStep + Motion.collapseDuration, "not before the last pill's curve has run out")
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(began), lab.lastPillDelay + Motion.collapseDuration, "not before the last pill's curve has run out")
         XCTAssertEqual(controller.model.phase, .idle)
         XCTAssertEqual(controller.model.visiblePills, 0)
     }
@@ -1110,8 +1172,7 @@ final class UIStatusTests: XCTestCase {
     /// never show under the collapsing pills), then the live session.
     @MainActor
     func testAOneWriteEnterFoldsThePillsThenShowsTheCountdown() async throws {
-        try XCTSkipIf(Motion.reduceMotion, "needs a non-zero pill stagger")
-        let lab = Lab()
+        let lab = Lab(readReduceMotion: { false })
         defer { lab.tearDown() }
         let controller = lab.controller
         let gate = AsyncGate()
@@ -1132,7 +1193,7 @@ final class UIStatusTests: XCTestCase {
         XCTAssertNotNil(controller.model.pendingCountdown)
         XCTAssertEqual(controller.widthTarget, pillsWidth, "the width stays while the pills fold")
 
-        let deadline = Date().addingTimeInterval(Motion.staggerDelay(index: 2, count: 3, reversed: false) + Motion.retractSettle() + 0.5)
+        let deadline = Date().addingTimeInterval(lab.foldDuration + 0.5)
         while controller.model.slotsPresent, Date() < deadline {
             XCTAssertTrue(controller.model.pillsCollapsing)
             XCTAssertEqual(lab.probe.applied.count, written, "no width write while the pills fold")
@@ -1147,8 +1208,8 @@ final class UIStatusTests: XCTestCase {
         )
         // Removing the slots retargets the eye; its reserved native width
         // remains until that return animation finishes, then releases once.
-        let widthSettle = Motion.itemResizeDuration + Motion.collapseSettleMargin
-        try? await Task.sleep(for: .seconds(widthSettle + 0.1))
+        let landed = await waitUntil { lab.probe.applied.count > written }
+        XCTAssertTrue(landed)
         XCTAssertEqual(controller.widthTarget, lab.widthWithoutSlots(phase: .starting), "the width retargets once, after the slots left")
         XCTAssertEqual(lab.probe.applied.count, written + 1)
         XCTAssertEqual(lab.probe.applied.last, controller.widthTarget, "the native reservation releases after the eye arrives")
@@ -1169,8 +1230,7 @@ final class UIStatusTests: XCTestCase {
     /// dropped collapse's completion never takes the slots out.
     @MainActor
     func testReopeningDuringAOneWriteCollapseDropsTheFoldAndBringsThePillsBack() async throws {
-        try XCTSkipIf(Motion.reduceMotion, "needs a non-zero pill stagger")
-        let lab = Lab()
+        let lab = Lab(readReduceMotion: { false })
         defer { lab.tearDown() }
         let controller = lab.controller
 
@@ -1181,7 +1241,7 @@ final class UIStatusTests: XCTestCase {
 
         controller.collapse()
         XCTAssertTrue(controller.model.pillsCollapsing)
-        try? await Task.sleep(for: .milliseconds(100))
+        await waitForLastPillToRetract(controller)
         XCTAssertEqual(controller.model.visiblePills, 0, "every pill on its way to the eye")
         XCTAssertTrue(controller.model.slotsPresent)
 
@@ -1196,7 +1256,7 @@ final class UIStatusTests: XCTestCase {
         XCTAssertFalse(controller.model.pillsCollapsing)
 
         // Past when the dropped collapse would have taken the slots out.
-        try? await Task.sleep(for: .milliseconds(Int(Motion.retractSettleDuration * 1000) + 100))
+        await lab.waitOutCancelledFold()
         XCTAssertTrue(controller.model.slotsPresent, "the dropped completion never fires")
         XCTAssertEqual(controller.model.visiblePills, DurationInput.Field.allCases.count)
         XCTAssertEqual(controller.model.phase, .entering(.start))
@@ -1210,8 +1270,7 @@ final class UIStatusTests: XCTestCase {
     /// whether or not something was typed.
     @MainActor
     func testClickingTheEyeDuringACollapseReopensThePills() async throws {
-        try XCTSkipIf(Motion.reduceMotion, "needs a non-zero pill stagger")
-        let lab = Lab()
+        let lab = Lab(readReduceMotion: { false })
         defer { lab.tearDown() }
         let controller = lab.controller
 
@@ -1222,7 +1281,7 @@ final class UIStatusTests: XCTestCase {
 
         // Nothing typed: without a fold in flight the click would collapse.
         controller.collapse()
-        try? await Task.sleep(for: .milliseconds(100))
+        await waitForLastPillToRetract(controller)
         XCTAssertTrue(controller.model.pillsCollapsing)
         controller.iconTapped()
         XCTAssertFalse(controller.model.pillsCollapsing, "the fold is dropped at once")
@@ -1235,12 +1294,12 @@ final class UIStatusTests: XCTestCase {
         controller.focus(.hours)
         XCTAssertTrue(controller.model.input.append(digit: 2, to: .hours))
         controller.collapse()
-        try? await Task.sleep(for: .milliseconds(100))
+        await waitForLastPillToRetract(controller)
         controller.iconTapped()
         XCTAssertEqual(controller.model.phase, .entering(.start), "reopened, not committed")
         XCTAssertNil(controller.model.pendingCountdown)
         XCTAssertNil(controller.model.input.total, "the reopen path starts fresh")
-        await lab.settleClose()
+        await lab.waitOutCancelledFold()
         XCTAssertTrue(controller.model.slotsPresent, "the dropped folds never take the slots out")
         XCTAssertEqual(controller.model.visiblePills, DurationInput.Field.allCases.count)
         XCTAssertEqual(controller.widthTarget, pillsWidth)
@@ -1251,23 +1310,22 @@ final class UIStatusTests: XCTestCase {
     /// Over a live session the same click reopens the pills in extend mode.
     @MainActor
     func testClickingTheEyeDuringACollapseOverASessionReopensTheExtendPills() async throws {
-        try XCTSkipIf(Motion.reduceMotion, "needs a non-zero pill stagger")
-        let lab = Lab()
+        let lab = Lab(readReduceMotion: { false })
         defer { lab.tearDown() }
         let controller = lab.controller
         await lab.manager.start(duration: 3600)
-        try? await Task.sleep(for: .milliseconds(200))
+        _ = await waitUntil { controller.model.phase == .running }
         XCTAssertEqual(controller.model.phase, .running)
 
         controller.expand(mode: .extend)
         await lab.settleOpen()
         controller.collapse()
-        try? await Task.sleep(for: .milliseconds(100))
+        await waitForLastPillToRetract(controller)
         XCTAssertTrue(controller.model.pillsCollapsing)
         controller.iconTapped()
         XCTAssertEqual(controller.model.phase, .entering(.extend))
         XCTAssertTrue(controller.model.slotsPresent)
-        await lab.settleClose()
+        await lab.waitOutCancelledFold()
         XCTAssertTrue(controller.model.slotsPresent, "the dropped fold never takes the slots out")
         XCTAssertEqual(controller.model.visiblePills, DurationInput.Field.allCases.count)
         XCTAssertEqual(controller.model.phase, .entering(.extend))
@@ -1282,8 +1340,7 @@ final class UIStatusTests: XCTestCase {
     /// the bar is written once, after them.
     @MainActor
     func testARefusedStartDuringACollapseRestoresThePillsAndDropsTheLanding() async throws {
-        try XCTSkipIf(Motion.reduceMotion, "needs a non-zero pill stagger")
-        let lab = Lab()
+        let lab = Lab(readReduceMotion: { false })
         defer { lab.tearDown() }
         let controller = lab.controller
         let gate = AsyncGate()
@@ -1300,7 +1357,7 @@ final class UIStatusTests: XCTestCase {
         await gate.waitUntilStarted()
         XCTAssertEqual(controller.model.phase, .starting)
         XCTAssertTrue(controller.model.pillsCollapsing)
-        try? await Task.sleep(for: .milliseconds(100))
+        await waitForLastPillToRetract(controller)
         XCTAssertEqual(controller.model.visiblePills, 0, "every pill on its way to the eye")
         XCTAssertTrue(controller.model.slotsPresent, "mid-fold")
         await gate.open()
@@ -1317,7 +1374,7 @@ final class UIStatusTests: XCTestCase {
         XCTAssertEqual(controller.model.input.text(for: .hours), "2")
         XCTAssertEqual(controller.model.startError, MenuBarModel.startFailedText)
 
-        await lab.settleClose()
+        await lab.waitOutCancelledFold()
         XCTAssertTrue(controller.model.slotsPresent, "the cancelled fold never takes the slots out")
         XCTAssertEqual(controller.model.startError, MenuBarModel.startFailedText)
         XCTAssertTrue(controller.model.startErrorShown)
@@ -1364,8 +1421,7 @@ final class UIStatusTests: XCTestCase {
     /// and that report must never be written under the fold.
     @MainActor
     func testClickingTheEyeDuringACollapseAfterARefusalEndsTheFoldBeforeTheLabelGoes() async throws {
-        try XCTSkipIf(Motion.reduceMotion, "needs a non-zero pill stagger")
-        let lab = Lab()
+        let lab = Lab(readReduceMotion: { false })
         defer { lab.tearDown() }
         let controller = lab.controller
         lab.h.backstop.failArm = true
@@ -1381,14 +1437,14 @@ final class UIStatusTests: XCTestCase {
             try? await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertEqual(controller.model.phase, .entering(.start))
-        await lab.settleClose()
+        await lab.waitOutCancelledFold()
         XCTAssertEqual(controller.model.startError, MenuBarModel.startFailedText)
         let withLabel = controller.widthTarget
         XCTAssertGreaterThan(withLabel, pillsWidth)
 
         // Esc, then the eye a moment into the fold.
         controller.collapse()
-        try? await Task.sleep(for: .milliseconds(100))
+        await waitForLastPillToRetract(controller)
         XCTAssertTrue(controller.model.pillsCollapsing)
         XCTAssertNotNil(controller.model.startError, "the label keeps its room through the fold")
         let written = lab.probe.applied.count
@@ -1399,7 +1455,7 @@ final class UIStatusTests: XCTestCase {
         XCTAssertTrue(controller.model.slotsPresent)
         XCTAssertEqual(lab.probe.writesWhileFolding, 0, lab.probe.foldingWrites.joined(separator: "; "))
 
-        await lab.settleClose()
+        await lab.waitOutCancelledFold()
         XCTAssertTrue(controller.model.slotsPresent, "the dropped fold never takes the slots out")
         XCTAssertEqual(controller.model.visiblePills, DurationInput.Field.allCases.count)
         XCTAssertEqual(controller.widthTarget, pillsWidth, "back to the pills' width without the label")
@@ -1413,8 +1469,7 @@ final class UIStatusTests: XCTestCase {
     /// width or the projected countdown.
     @MainActor
     func testAnEarlyEscOrEnterFoldsWhateverIsUpAndTakesTheSlotsOutOnce() async throws {
-        try XCTSkipIf(Motion.reduceMotion, "needs a non-zero pill stagger")
-        let lab = Lab()
+        let lab = Lab(readReduceMotion: { false })
         defer { lab.tearDown() }
         let controller = lab.controller
 

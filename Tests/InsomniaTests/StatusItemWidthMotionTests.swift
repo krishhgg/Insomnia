@@ -6,16 +6,20 @@ import XCTest
 final class StatusItemWidthMotionTests: XCTestCase {
     @MainActor
     func testChangingPresentationFinishesDefaultReservationBeforeHidingItsReveal() async throws {
-        try XCTSkipIf(Motion.reduceMotion, "requires an in-flight width reveal")
         _ = NSApplication.shared
         for mode in [Config.MenuBarMode.compact, .minimal] {
             let h = Harness()
             defer { h.home.destroy() }
             let manager = h.makeManager()
-            let controller = StatusItemController(manager: manager, status: PlaceholderStatus(), showSettings: {})
+            let controller = StatusItemController(
+                manager: manager, status: PlaceholderStatus(), showSettings: {}, readReduceMotion: { false }
+            )
             let motion = try XCTUnwrap(controller.model.widthMotion)
             controller.expand(mode: .start)
-            try? await Task.sleep(for: .milliseconds(150))
+            let openedBy = Date().addingTimeInterval(2)
+            while controller.widthTarget <= 32, Date() < openedBy {
+                try await Task.sleep(for: .milliseconds(5))
+            }
             XCTAssertGreaterThan(controller.widthTarget, 32)
             controller.collapse()
             let deadline = Date().addingTimeInterval(2)
