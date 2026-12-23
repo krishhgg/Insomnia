@@ -6,6 +6,8 @@ import Observation
 @Observable
 final class LiveStatusSource: StatusSource {
     @ObservationIgnored private let services: AppServices
+    @ObservationIgnored private var instantRefreshGeneration: UInt64 = 0
+    @ObservationIgnored private var pendingInstantRefreshGeneration: UInt64?
 
     init(services: AppServices) {
         self.services = services
@@ -27,13 +29,29 @@ final class LiveStatusSource: StatusSource {
     var locationPermission: LocationPermission { services.locationPermission }
 
     func refreshOnDemand() {
-        Task { @MainActor [services] in
-            await services.refreshOnDemand()
+        _ = performRefreshOnDemand()
+    }
+
+    @discardableResult
+    func performRefreshOnDemand() -> Task<Void, Never> {
+        let includeInstant = pendingInstantRefreshGeneration == nil
+        pendingInstantRefreshGeneration = nil
+        return Task { @MainActor [services] in
+            await services.refreshOnDemand(includeInstant: includeInstant)
         }
     }
 
     func refreshInstant() {
         services.refreshInstant()
+        instantRefreshGeneration &+= 1
+        let generation = instantRefreshGeneration
+        pendingInstantRefreshGeneration = generation
+        // Expire after the current main-actor turn so a later standalone
+        // refreshOnDemand() still refreshes instant fields.
+        Task { @MainActor [weak self] in
+            guard let self, self.pendingInstantRefreshGeneration == generation else { return }
+            self.pendingInstantRefreshGeneration = nil
+        }
     }
 
     func instantWatts() -> Double? {
@@ -41,7 +59,7 @@ final class LiveStatusSource: StatusSource {
     }
 
     func batteryTimeRemaining() -> BatteryTimeRemaining? {
-        PowerMonitor.readTimeRemaining()
+        services.batteryTimeRemaining()
     }
 
     func instantThermalState() -> ProcessInfo.ThermalState {

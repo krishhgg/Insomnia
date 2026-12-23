@@ -4,22 +4,75 @@ import Observation
 /// Everything the menu shows about the machine. Updated by AppServices on
 /// each OS event; `refreshOnDemand()` fills the on-demand fields (watts,
 /// SSID, browser flags) when the popover opens.
+///
+/// Every observable property guards writes with `!=` so no-op refreshes never
+/// emit redundant SwiftUI body invalidations.
 @MainActor
 @Observable
 final class SystemStatus {
-    var lidClosed: Bool = false
-    var batteryPercent: Int?
-    var isCharging: Bool = false
-    var thermalState: ProcessInfo.ThermalState = .nominal
-    var wifiSSID: String?
+    @ObservationIgnored private var _lidClosed: Bool = false
+    var lidClosed: Bool {
+        get { access(keyPath: \.lidClosed); return _lidClosed }
+        set { update(\._lidClosed, to: newValue, keyPath: \.lidClosed) }
+    }
+
+    @ObservationIgnored private var _batteryPercent: Int?
+    var batteryPercent: Int? {
+        get { access(keyPath: \.batteryPercent); return _batteryPercent }
+        set { update(\._batteryPercent, to: newValue, keyPath: \.batteryPercent) }
+    }
+
+    @ObservationIgnored private var _isCharging: Bool = false
+    var isCharging: Bool {
+        get { access(keyPath: \.isCharging); return _isCharging }
+        set { update(\._isCharging, to: newValue, keyPath: \.isCharging) }
+    }
+
+    @ObservationIgnored private var _thermalState: ProcessInfo.ThermalState = .nominal
+    var thermalState: ProcessInfo.ThermalState {
+        get { access(keyPath: \.thermalState); return _thermalState }
+        set { update(\._thermalState, to: newValue, keyPath: \.thermalState) }
+    }
+
+    @ObservationIgnored private var _wifiSSID: String?
+    var wifiSSID: String? {
+        get { access(keyPath: \.wifiSSID); return _wifiSSID }
+        set { update(\._wifiSSID, to: newValue, keyPath: \.wifiSSID) }
+    }
+
     /// Length of the last Wi-Fi outage this session, in seconds.
-    var lastGap: TimeInterval?
-    var frozenCount: Int = 0
-    var dockerPaused: Bool = false
+    @ObservationIgnored private var _lastGap: TimeInterval?
+    var lastGap: TimeInterval? {
+        get { access(keyPath: \.lastGap); return _lastGap }
+        set { update(\._lastGap, to: newValue, keyPath: \.lastGap) }
+    }
+
+    @ObservationIgnored private var _frozenCount: Int = 0
+    var frozenCount: Int {
+        get { access(keyPath: \.frozenCount); return _frozenCount }
+        set { update(\._frozenCount, to: newValue, keyPath: \.frozenCount) }
+    }
+
+    @ObservationIgnored private var _dockerPaused: Bool = false
+    var dockerPaused: Bool {
+        get { access(keyPath: \.dockerPaused); return _dockerPaused }
+        set { update(\._dockerPaused, to: newValue, keyPath: \.dockerPaused) }
+    }
+
     /// Running Chromium browsers missing the two flags.
-    var throttledBrowsers: [ThrottledBrowser] = []
+    @ObservationIgnored private var _throttledBrowsers: [ThrottledBrowser] = []
+    var throttledBrowsers: [ThrottledBrowser] {
+        get { access(keyPath: \.throttledBrowsers); return _throttledBrowsers }
+        set { update(\._throttledBrowsers, to: newValue, keyPath: \.throttledBrowsers) }
+    }
+
     /// Full detail for the relaunch item (bundle id + name).
-    var browsers: [BrowserStatus] = []
+    @ObservationIgnored private var _browsers: [BrowserStatus] = []
+    var browsers: [BrowserStatus] {
+        get { access(keyPath: \.browsers); return _browsers }
+        set { update(\._browsers, to: newValue, keyPath: \.browsers) }
+    }
+
     /// Why each browser's last relaunch did not happen, by bundle id: the
     /// text the notification carries, which names the browser. The menu
     /// shows each as a warning line, because a notification can be turned
@@ -27,11 +80,20 @@ final class SystemStatus {
     /// browser's line is cleared when its next relaunch starts, and every
     /// line when a session starts; the end of a session leaves them, since
     /// the browsers they name may still be closed.
-    var relaunchProblems: [String: String] = [:]
+    @ObservationIgnored private var _relaunchProblems: [String: String] = [:]
+    var relaunchProblems: [String: String] {
+        get { access(keyPath: \.relaunchProblems); return _relaunchProblems }
+        set { update(\._relaunchProblems, to: newValue, keyPath: \.relaunchProblems) }
+    }
+
     /// Why the failover could not join the hotspot this session, if a join
     /// was skipped for want of a readable password, and for which SSID.
     /// The menu shows it while that SSID is the one configured.
-    var hotspotPasswordReport: HotspotPasswordReport?
+    @ObservationIgnored private var _hotspotPasswordReport: HotspotPasswordReport?
+    var hotspotPasswordReport: HotspotPasswordReport? {
+        get { access(keyPath: \.hotspotPasswordReport); return _hotspotPasswordReport }
+        set { update(\._hotspotPasswordReport, to: newValue, keyPath: \.hotspotPasswordReport) }
+    }
 
     @ObservationIgnored var refresher: (@MainActor () async -> Void)?
 
@@ -39,6 +101,17 @@ final class SystemStatus {
     func refreshOnDemand() {
         guard let refresher else { return }
         Task { @MainActor in await refresher() }
+    }
+
+    private func update<T: Equatable>(
+        _ storage: ReferenceWritableKeyPath<SystemStatus, T>,
+        to value: T,
+        keyPath: KeyPath<SystemStatus, T>
+    ) {
+        guard self[keyPath: storage] != value else { return }
+        withMutation(keyPath: keyPath) {
+            self[keyPath: storage] = value
+        }
     }
 }
 
@@ -66,8 +139,10 @@ final class AppServices {
     /// watches the support directory for lid events.
     private let lidSimulation: (any LidSimulating)?
     private let lidSimulationEnabled: Bool
-    private let power = PowerMonitor()
+    private let power: PowerMonitor
+    private let wifiReader: WiFiStatusReader
     private let browser: BrowserThrottle
+    private let browserScanner: (@MainActor (Config) async -> (statuses: [BrowserStatus], throttled: [ThrottledBrowser]))?
     /// Last trusted display/keyboard brightness for the lid close (spec
     /// section 4): read every 30 s while the lid is open, at start, and 3 s
     /// after each lid open (the backlight stays suppressed briefly after the
@@ -82,9 +157,17 @@ final class AppServices {
     private var floors: FloorRuleDriver?
     private var network: NetworkFailover?
     private var networkTask: Task<Void, Never>?
-    private var lidTasks: [Task<Void, Never>] = []
-    private var floorTasks: [Task<Void, Never>] = []
-    private var browserTasks: [Task<Void, Never>] = []
+    private var lidTasks: [UUID: Task<Void, Never>] = [:]
+    private var lidTail: (id: UUID, task: Task<Void, Never>)?
+    private var floorTasks: [UUID: Task<Void, Never>] = [:]
+    private var floorTail: (id: UUID, task: Task<Void, Never>)?
+    private var browserTasks: [UUID: Task<Void, Never>] = [:]
+
+    var activeLidTaskCount: Int { lidTasks.count }
+    var activeFloorTaskCount: Int { floorTasks.count }
+    var activeBrowserTaskCount: Int { browserTasks.count }
+    var hasLidTail: Bool { lidTail != nil }
+    var hasFloorTail: Bool { floorTail != nil }
     /// Relaunches started so far, and the newest one of each browser, by
     /// bundle id. Only the newest relaunch of a browser reports its outcome.
     private var relaunchCount = 0
@@ -107,7 +190,10 @@ final class AppServices {
         keyboard: any KeyboardBacklighting = NoopKeyboardBacklight(),
         keychain: any KeychainStoring = KeychainStore(),
         locationPermission: LocationPermission = LocationPermission(),
+        power: PowerMonitor? = nil,
+        wifiReader: WiFiStatusReader? = nil,
         browser: BrowserThrottle? = nil,
+        browserScanner: (@MainActor (Config) async -> (statuses: [BrowserStatus], throttled: [ThrottledBrowser]))? = nil,
         idleSeconds: @escaping @Sendable () -> Double = { UserInput.secondsSinceLastInput() },
         lidSimulation: (any LidSimulating)? = LidSimulationBuild.makeWatcher(),
         lidSimulationEnabled: Bool = LidSimulationBuild.isCompiledIn
@@ -124,7 +210,10 @@ final class AppServices {
         self.docker = DockerRule(freezer: freezer)
         self.keychain = keychain
         self.locationPermission = locationPermission
+        self.power = power ?? PowerMonitor()
+        self.wifiReader = wifiReader ?? WiFiStatusReader()
         self.browser = browser ?? BrowserThrottle()
+        self.browserScanner = browserScanner
         status.refresher = { [weak self] in await self?.refreshOnDemand() }
     }
 
@@ -182,7 +271,7 @@ final class AppServices {
         // Apply the floors once: the battery may already be below one.
         powerChanged()
 
-        let net = NetworkFailover(paths: paths, keychain: keychain, notifier: notifier) { [weak manager] in
+        let net = NetworkFailover(paths: paths, keychain: keychain, wifiReader: wifiReader, notifier: notifier) { [weak manager] in
             manager?.config ?? Config()
         }
         net.onRecovered = { [weak self] gap in self?.status.lastGap = gap }
@@ -196,7 +285,7 @@ final class AppServices {
             }
         }
 
-        browserTasks.append(Task { await self.refreshBrowsers() })
+        _ = trackBrowserTask { [weak self] in await self?.refreshBrowsers() }
         syncState()
     }
 
@@ -215,10 +304,8 @@ final class AppServices {
         postOpenSampleTask = nil
         networkTask?.cancel()
         networkTask = nil
-        for task in lidTasks { task.cancel() }
-        lidTasks.removeAll()
-        for task in floorTasks { task.cancel() }
-        floorTasks.removeAll()
+        cancelLidTasks()
+        cancelFloorTasks()
         cancelBrowserTasks()
         network?.stop()
         network = nil
@@ -260,7 +347,7 @@ final class AppServices {
     /// reads as the session takes it.
     func refreshInstant() {
         power.refreshBattery()
-        syncPower()
+        syncPower(includeThermal: false)
         // Read here, not through the monitor: its copy moves only with the
         // notification, so the floors see every change, and it is not
         // kept current outside a session.
@@ -274,11 +361,15 @@ final class AppServices {
     }
 
     /// Battery + lid + SSID + browser flags. The menu kicks this off for the
-    /// next opening, since the last two have to be awaited.
-    func refreshOnDemand() async {
-        refreshInstant()
-        status.wifiSSID = await currentSSID()
-        await refreshBrowsers()
+    /// next opening, since the last two have to be awaited. Pass
+    /// `includeInstant: false` when the caller already ran `refreshInstant()`.
+    func refreshOnDemand(includeInstant: Bool = true) async {
+        if includeInstant {
+            refreshInstant()
+        }
+        async let ssid: Void = refreshSSID()
+        async let browsers: Void = refreshBrowsers()
+        _ = await (ssid, browsers)
     }
 
     /// Instant battery power, read only when requested by the UI.
@@ -286,11 +377,31 @@ final class AppServices {
         power.instantWatts()
     }
 
+    /// Battery time remaining, reusing the snapshot just taken by
+    /// `refreshInstant()` / `PowerMonitor` when available.
+    func batteryTimeRemaining() -> BatteryTimeRemaining? {
+        power.batteryTimeRemaining()
+    }
+
+    /// Cancel lid tasks in flight. Called by `stop()`.
+    func cancelLidTasks() {
+        for task in lidTasks.values { task.cancel() }
+        lidTasks.removeAll()
+        lidTail = nil
+    }
+
+    /// Cancel floor evaluation tasks in flight. Called by `stop()`.
+    func cancelFloorTasks() {
+        for task in floorTasks.values { task.cancel() }
+        floorTasks.removeAll()
+        floorTail = nil
+    }
+
     /// Cancel browser scans and relaunches in flight. `stop()` calls this
     /// when the session ends; a relaunch waiting for the browser to start
     /// then returns at once and posts nothing.
     func cancelBrowserTasks() {
-        for task in browserTasks { task.cancel() }
+        for task in browserTasks.values { task.cancel() }
         browserTasks.removeAll()
     }
 
@@ -310,12 +421,14 @@ final class AppServices {
     /// started; otherwise it is dropped, with no line and no notification,
     /// so an old outcome never stands in for a newer one.
     func relaunchUnthrottled(_ target: ThrottledBrowser) async {
-        let task = Task { @MainActor [weak self] in
+        let task = trackBrowserTask { [weak self] in
             guard let self else { return }
             self.relaunchCount += 1
             let relaunch = self.relaunchCount
             self.newestRelaunch[target.bundleId] = relaunch
-            self.status.relaunchProblems[target.bundleId] = nil
+            if self.status.relaunchProblems[target.bundleId] != nil {
+                self.status.relaunchProblems[target.bundleId] = nil
+            }
             let outcome = await self.browser.relaunchUnthrottled(bundleId: target.bundleId)
             guard !Task.isCancelled, self.newestRelaunch[target.bundleId] == relaunch else {
                 Log.info("relaunch of \(target.bundleId) outlived its session or a newer relaunch; its outcome is dropped")
@@ -330,7 +443,6 @@ final class AppServices {
             guard !Task.isCancelled else { return }
             await self.refreshBrowsers()
         }
-        browserTasks.append(task)
         await task.value
     }
 
@@ -401,6 +513,72 @@ final class AppServices {
         }
     }
 
+    /// Enqueue a serialized lid task, removing it from `lidTasks` and clearing
+    /// `lidTail` as soon as it finishes. Internal so tests can verify FIFO
+    /// serialization and zero retention without starting real OS observers.
+    @discardableResult
+    func enqueueLidTask(_ operation: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        let id = UUID()
+        let previous = lidTail?.task
+        let task = Task { @MainActor [weak self] in
+            defer {
+                if let self {
+                    self.lidTasks.removeValue(forKey: id)
+                    if self.lidTail?.id == id {
+                        self.lidTail = nil
+                    }
+                }
+            }
+            var prior = previous
+            await prior?.value
+            prior = nil
+            guard !Task.isCancelled else { return }
+            await operation()
+        }
+        lidTasks[id] = task
+        lidTail = (id, task)
+        return task
+    }
+
+    /// Enqueue a serialized floor-rule task, removing it from `floorTasks` and
+    /// clearing `floorTail` as soon as it finishes.
+    @discardableResult
+    func enqueueFloorTask(_ operation: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        let id = UUID()
+        let previous = floorTail?.task
+        let task = Task { @MainActor [weak self] in
+            defer {
+                if let self {
+                    self.floorTasks.removeValue(forKey: id)
+                    if self.floorTail?.id == id {
+                        self.floorTail = nil
+                    }
+                }
+            }
+            var prior = previous
+            await prior?.value
+            prior = nil
+            guard !Task.isCancelled else { return }
+            await operation()
+        }
+        floorTasks[id] = task
+        floorTail = (id, task)
+        return task
+    }
+
+    /// Track a browser scan/relaunch task in `browserTasks`, pruning its ID
+    /// when it finishes.
+    @discardableResult
+    func trackBrowserTask(_ operation: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        let id = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer { self?.browserTasks.removeValue(forKey: id) }
+            await operation()
+        }
+        browserTasks[id] = task
+        return task
+    }
+
     private func lidChanged(_ closed: Bool) {
         lastLidEvent = closed
         status.lidClosed = closed
@@ -408,10 +586,8 @@ final class AppServices {
         // Numbered now, not when its turn comes: an open makes a close that
         // is still queued or waiting on a Docker probe stale at once.
         let event = actions.lidEventArrived()
-        let previous = lidTasks.last
-        let task = Task { @MainActor in
-            await previous?.value
-            guard !Task.isCancelled, self.running else { return }
+        _ = enqueueLidTask { [weak self] in
+            guard let self, !Task.isCancelled, self.running else { return }
             if closed { await actions.onClose(event: event) } else { await actions.onOpen() }
             guard !Task.isCancelled, self.running else { return }
             self.syncState()
@@ -421,7 +597,6 @@ final class AppServices {
             self.powerChanged()
             if !closed { self.scheduleSampleAfterOpen() }
         }
-        lidTasks.append(task)
     }
 
     /// A reading taken while the lid is closed is the darkened value, never
@@ -452,21 +627,20 @@ final class AppServices {
         let charging = power.isCharging
         let thermal = power.thermalState
         let lidClosed = status.lidClosed
-        let previous = floorTasks.last
-        let task = Task { @MainActor in
-            await previous?.value
-            guard !Task.isCancelled, self.running else { return }
+        _ = enqueueFloorTask { [weak self] in
+            guard let self, !Task.isCancelled, self.running else { return }
             await floors.run(battery: battery, isCharging: charging, thermal: thermal, lidClosed: lidClosed)
             guard !Task.isCancelled, self.running else { return }
             self.syncState()
         }
-        floorTasks.append(task)
     }
 
-    private func syncPower() {
+    private func syncPower(includeThermal: Bool = true) {
         status.batteryPercent = power.percent
         status.isCharging = power.isCharging
-        status.thermalState = power.thermalState
+        if includeThermal {
+            status.thermalState = power.thermalState
+        }
     }
 
     private func syncState() {
@@ -475,8 +649,18 @@ final class AppServices {
         status.dockerPaused = s.dockerFrozen
     }
 
+    private func refreshSSID() async {
+        status.wifiSSID = await currentSSID()
+    }
+
     private func refreshBrowsers() async {
         let config = manager?.config ?? Config()
+        if let browserScanner {
+            let scanned = await browserScanner(config)
+            status.browsers = scanned.statuses
+            status.throttledBrowsers = scanned.throttled
+            return
+        }
         let statuses = await browser.scan(config: config)
         status.browsers = statuses
         status.throttledBrowsers = browser.throttledBrowsers
@@ -484,8 +668,7 @@ final class AppServices {
 
     private func currentSSID() async -> String? {
         if let network { return await network.currentSSID() }
-        let probe = NetworkFailover(paths: paths, keychain: keychain, notifier: notifier) { Config() }
-        return await probe.currentSSID()
+        return await wifiReader.currentSSID()
     }
 }
 

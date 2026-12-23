@@ -36,6 +36,14 @@ enum BatteryTimeRemaining: Equatable, Sendable {
     case calculating
 }
 
+/// One `IOPSCopyPowerSourcesInfo()` snapshot parsed into battery charge,
+/// charger state, and time remaining in a single pass.
+struct PowerSnapshot: Equatable, Sendable {
+    let battery: BatteryStatus
+    let charging: Bool
+    let timeRemaining: BatteryTimeRemaining?
+}
+
 /// Spec section 6 event sources: `IOPSNotificationCreateRunLoopSource` for
 /// battery changes and `ProcessInfo.thermalStateDidChangeNotification`.
 /// Watts are read from `AppleSmartBattery` only when `instantWatts()` is
@@ -45,30 +53,56 @@ enum BatteryTimeRemaining: Equatable, Sendable {
 @MainActor
 final class PowerMonitor {
     typealias Reader = @Sendable () -> (battery: BatteryStatus, charging: Bool)
+    typealias SnapshotReader = @Sendable () -> PowerSnapshot
+
+    /// How long `batteryTimeRemaining()` may reuse the time remaining already
+    /// read by `refreshBattery()` or `handleBattery()` before taking a fresh
+    /// IOKit snapshot (covers the immediate popover-open and observation reads
+    /// without keeping stale figures across the periodic popover tick).
+    static let timeRemainingReuseWindow: Duration = .milliseconds(250)
 
     private(set) var battery: BatteryStatus = .none
     var percent: Int? { battery.percent }
     /// True when on AC power or actively charging. The floor rules treat
     /// "charger connected" as the undo condition (spec section 6).
     private(set) var isCharging: Bool = false
+    private(set) var timeRemaining: BatteryTimeRemaining?
     private(set) var thermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
 
     /// Called on the main actor after any battery or thermal change.
     var onChange: (() -> Void)?
 
-    private let reader: Reader
+    private let snapshotReader: SnapshotReader
     private let recheckDelay: Duration
+    private let clock: @Sendable () -> ContinuousClock.Instant
+    private var freshTimeRemainingAt: ContinuousClock.Instant?
     private var source: CFRunLoopSource?
     private var thermalObserver: NSObjectProtocol?
     private var running = false
     private var recheck: Task<Void, Never>?
 
-    /// `reader` and `recheckDelay` are injection points for tests; the
-    /// defaults read IOKit and wait 30 s between re-reads of an unreadable
-    /// battery.
-    init(reader: @escaping Reader = { PowerMonitor.readBattery() }, recheckDelay: Duration = .seconds(30)) {
-        self.reader = reader
+    /// `snapshotReader`, `recheckDelay`, and `clock` are injection points for
+    /// tests; the defaults read a single IOKit snapshot and wait 30 s between
+    /// re-reads of an unreadable battery.
+    init(
+        snapshotReader: @escaping SnapshotReader = { PowerMonitor.readSnapshot() },
+        recheckDelay: Duration = .seconds(30),
+        clock: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
+    ) {
+        self.snapshotReader = snapshotReader
         self.recheckDelay = recheckDelay
+        self.clock = clock
+    }
+
+    /// Convenience initializer for tests injecting a `(battery, charging)` reader.
+    convenience init(reader: @escaping Reader, recheckDelay: Duration = .seconds(30)) {
+        self.init(
+            snapshotReader: {
+                let snap = reader()
+                return PowerSnapshot(battery: snap.battery, charging: snap.charging, timeRemaining: nil)
+            },
+            recheckDelay: recheckDelay
+        )
     }
 
     func start() {
@@ -99,6 +133,7 @@ final class PowerMonitor {
 
     func stop() {
         running = false
+        freshTimeRemainingAt = nil
         recheck?.cancel()
         recheck = nil
         if let s = source {
@@ -119,27 +154,49 @@ final class PowerMonitor {
     /// that stays unreadable keeps its count; one that has just become
     /// unreadable gets a recheck if none is pending.
     func refreshBattery() {
-        let snap = reader()
+        let snap = snapshotReader()
         if case .unreadable = snap.battery, case .unreadable = battery {
             // Keep the count.
         } else {
             battery = snap.battery
         }
         isCharging = snap.charging
+        timeRemaining = snap.timeRemaining
+        freshTimeRemainingAt = clock()
         if recheck == nil { scheduleRecheckIfUnreadable() }
+    }
+
+    /// Time remaining for the popover. Reuses the snapshot already taken by
+    /// `refreshBattery()` or `handleBattery()` while within
+    /// `timeRemainingReuseWindow` (covering both the immediate popover-open
+    /// read and the follow-up `observePopoverPower` read); otherwise reads a
+    /// fresh snapshot without mutating unreadable-battery miss counts.
+    func batteryTimeRemaining() -> BatteryTimeRemaining? {
+        if let takenAt = freshTimeRemainingAt {
+            let elapsed = takenAt.duration(to: clock())
+            if elapsed >= .zero, elapsed <= Self.timeRemainingReuseWindow {
+                return timeRemaining
+            }
+            freshTimeRemainingAt = nil
+        }
+        let snap = snapshotReader()
+        timeRemaining = snap.timeRemaining
+        return snap.timeRemaining
     }
 
     /// The read behind IOKit events and the recheck. A miss after a miss
     /// counts up, so the floor rules can tell one transient failure from a
     /// battery that stays unreadable.
     private func readCountingMisses() {
-        let snap = reader()
+        let snap = snapshotReader()
         if case .unreadable = snap.battery, case let .unreadable(misses) = battery {
             battery = .unreadable(misses: min(misses + 1, 2))
         } else {
             battery = snap.battery
         }
         isCharging = snap.charging
+        timeRemaining = snap.timeRemaining
+        freshTimeRemainingAt = clock()
         scheduleRecheckIfUnreadable()
     }
 
@@ -161,13 +218,49 @@ final class PowerMonitor {
 
     // MARK: Reads
 
-    nonisolated static func readBattery() -> (battery: BatteryStatus, charging: Bool) {
-        var sources: [[String: Any]]?
-        if let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-           let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] {
-            sources = list.compactMap { IOPSGetPowerSourceDescription(info, $0)?.takeUnretainedValue() as? [String: Any] }
+    nonisolated static func readPowerSources() -> [[String: Any]]? {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else {
+            return nil
         }
-        return classify(sources: sources, hasBatteryService: hasBatteryService, externalPowerConnected: externalPowerConnected)
+        return list.compactMap { IOPSGetPowerSourceDescription(info, $0)?.takeUnretainedValue() as? [String: Any] }
+    }
+
+    /// Reads `IOPSCopyPowerSourcesInfo()` once and parses battery status,
+    /// charger state, and time remaining from that single snapshot.
+    nonisolated static func readSnapshot(
+        powerSources: () -> [[String: Any]]? = readPowerSources,
+        hasBatteryService: () -> Bool = hasBatteryService,
+        externalPowerConnected: () -> Bool? = externalPowerConnected
+    ) -> PowerSnapshot {
+        snapshot(
+            sources: powerSources(),
+            hasBatteryService: hasBatteryService,
+            externalPowerConnected: externalPowerConnected
+        )
+    }
+
+    nonisolated static func snapshot(
+        sources: [[String: Any]]?,
+        hasBatteryService: () -> Bool,
+        externalPowerConnected: () -> Bool?
+    ) -> PowerSnapshot {
+        let classified = classify(
+            sources: sources,
+            hasBatteryService: hasBatteryService,
+            externalPowerConnected: externalPowerConnected
+        )
+        let remaining = sources.flatMap { timeRemaining(sources: $0) }
+        return PowerSnapshot(
+            battery: classified.battery,
+            charging: classified.charging,
+            timeRemaining: remaining
+        )
+    }
+
+    nonisolated static func readBattery() -> (battery: BatteryStatus, charging: Bool) {
+        let snap = readSnapshot()
+        return (snap.battery, snap.charging)
     }
 
     /// The power source descriptions as `BatteryStatus`. `sources` is nil
@@ -240,9 +333,7 @@ final class PowerMonitor {
     /// internal battery, or on the adapter without charging (full, or held at
     /// a charge limit), where there is no time to give.
     nonisolated static func readTimeRemaining() -> BatteryTimeRemaining? {
-        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-              let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return nil }
-        let sources = list.compactMap { IOPSGetPowerSourceDescription(info, $0)?.takeUnretainedValue() as? [String: Any] }
+        guard let sources = readPowerSources() else { return nil }
         return timeRemaining(sources: sources)
     }
 
