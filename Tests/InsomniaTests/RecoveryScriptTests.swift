@@ -1405,7 +1405,21 @@ final class RecoveryScriptTests: XCTestCase {
     /// state.json stays, even with --purge, so a later Insomnia that can
     /// make the call restores it. The output names the level to set.
     func testUninstallCompletesPastARefusedBrightnessAndKeepsTheJournal() throws {
-        for purge in [false, true] {
+        struct Outcome: Sendable {
+            let purge: Bool
+            let status: Int32
+            let stdout: String
+            let stderr: String
+            let plistExists: Bool
+            let appExists: Bool
+            let stateExists: Bool
+            let configExists: Bool
+            let statePath: String
+            let savedDisplayBrightness: Double?
+            let displayRestoreRefused: Bool?
+            let badRequirement: Bool
+        }
+        let outcomes = try runConcurrently([false, true]) { purge -> Outcome in
             let f = try ScriptFixture()
             defer { f.destroy() }
             try f.installMachinery()
@@ -1413,17 +1427,34 @@ final class RecoveryScriptTests: XCTestCase {
             try f.writeState(#"{"sleepDisabledByUs":false,"lowPowerSetByUs":false,"frozenProcesses":[],"dockerFrozen":false,"savedDisplayBrightness":0.6,"displayRestoreRefused":true}"#)
 
             let r = try f.run(f.uninstall, purge ? ["--purge"] : [])
-
-            XCTAssertEqual(r.status, 0, "purge \(purge): " + r.stderr + r.stdout)
-            XCTAssertFalse(f.exists(f.plist), "purge \(purge)")
-            XCTAssertFalse(f.exists(f.app), "purge \(purge)")
-            XCTAssertTrue(f.exists(f.state), "purge \(purge)")
-            XCTAssertEqual(try f.stateJSON()["savedDisplayBrightness"] as? Double, 0.6)
-            XCTAssertEqual(try f.stateJSON()["displayRestoreRefused"] as? Bool, true)
-            XCTAssertEqual(f.exists(f.config), !purge, "purge \(purge)")
-            XCTAssertTrue(r.stdout.contains("  - display brightness 0.6"), r.stdout)
-            XCTAssertTrue(r.stdout.contains("Set the level with the brightness keys or Control Center"), r.stdout)
-            XCTAssertTrue(r.stdout.contains("Kept \(f.state.path): it holds the brightness listed above."), r.stdout)
+            let stateJSON = try f.stateJSON()
+            return Outcome(
+                purge: purge,
+                status: r.status,
+                stdout: r.stdout,
+                stderr: r.stderr,
+                plistExists: f.exists(f.plist),
+                appExists: f.exists(f.app),
+                stateExists: f.exists(f.state),
+                configExists: f.exists(f.config),
+                statePath: f.state.path,
+                savedDisplayBrightness: stateJSON["savedDisplayBrightness"] as? Double,
+                displayRestoreRefused: stateJSON["displayRestoreRefused"] as? Bool,
+                badRequirement: f.calls().contains("codesign BAD-REQUIREMENT")
+            )
+        }
+        for o in outcomes {
+            XCTAssertFalse(o.badRequirement, "purge \(o.purge)")
+            XCTAssertEqual(o.status, 0, "purge \(o.purge): " + o.stderr + o.stdout)
+            XCTAssertFalse(o.plistExists, "purge \(o.purge)")
+            XCTAssertFalse(o.appExists, "purge \(o.purge)")
+            XCTAssertTrue(o.stateExists, "purge \(o.purge)")
+            XCTAssertEqual(o.savedDisplayBrightness, 0.6)
+            XCTAssertEqual(o.displayRestoreRefused, true)
+            XCTAssertEqual(o.configExists, !o.purge, "purge \(o.purge)")
+            XCTAssertTrue(o.stdout.contains("  - display brightness 0.6"), o.stdout)
+            XCTAssertTrue(o.stdout.contains("Set the level with the brightness keys or Control Center"), o.stdout)
+            XCTAssertTrue(o.stdout.contains("Kept \(o.statePath): it holds the brightness listed above."), o.stdout)
         }
     }
     /// The backstop leaves an output device entry alone and exits 0, but
@@ -1577,23 +1608,33 @@ final class RecoveryScriptTests: XCTestCase {
     /// has no preferences at all; both count as checked, as macOS 26's
     /// "does not exist" does, not as unreadable (#95).
     func testUninstallReportsNoUnrecordedAppNapWhenNoneIsSet() throws {
-        for wording in ["26", "27-key", "27-domain"] {
-            fx.destroy()
-            fx = try ScriptFixture()
-            try fx.installMachinery()
-            try fx.writeState(#"{"sleepDisabledByUs":false,"lowPowerSetByUs":false,"frozenProcesses":[],"dockerFrozen":false}"#)
-            try fx.writeConfig(#"{"agentList":["com.google.Chrome","com.example.extra"]}"#)
-            try fx.setDefaultsWording(wording)
+        struct Outcome: Sendable {
+            let wording: String
+            let status: Int32
+            let stdout: String
+            let stderr: String
+            let calls: [String]
+        }
+        let outcomes = try runConcurrently(["26", "27-key", "27-domain"]) { wording -> Outcome in
+            let f = try ScriptFixture()
+            defer { f.destroy() }
+            try f.installMachinery()
+            try f.writeState(#"{"sleepDisabledByUs":false,"lowPowerSetByUs":false,"frozenProcesses":[],"dockerFrozen":false}"#)
+            try f.writeConfig(#"{"agentList":["com.google.Chrome","com.example.extra"]}"#)
+            try f.setDefaultsWording(wording)
 
-            let r = try fx.run(fx.uninstall)
-
-            XCTAssertEqual(r.status, 0, "\(wording): " + r.stderr + r.stdout)
-            let expected = (Config.defaultAgentList + ["com.example.extra"]).map { "defaults read \($0) NSAppSleepDisabled" }
-            XCTAssertEqual(fx.calls().filter { $0.hasPrefix("defaults") }, expected, wording)
-            XCTAssertTrue(r.stdout.contains("Checking App Nap settings of agent apps"), "\(wording): " + r.stdout)
-            XCTAssertTrue(r.stdout.contains("none of the \(expected.count) agent apps checked has NSAppSleepDisabled set"), "\(wording): " + r.stdout)
-            XCTAssertFalse(r.stdout.contains("could not read NSAppSleepDisabled"), "\(wording): " + r.stdout)
-            XCTAssertFalse(r.stdout.contains("defaults delete"), "\(wording): " + r.stdout)
+            let r = try f.run(f.uninstall)
+            return Outcome(wording: wording, status: r.status, stdout: r.stdout, stderr: r.stderr, calls: f.calls())
+        }
+        let expected = (Config.defaultAgentList + ["com.example.extra"]).map { "defaults read \($0) NSAppSleepDisabled" }
+        for o in outcomes {
+            XCTAssertFalse(o.calls.contains("codesign BAD-REQUIREMENT"), "\(o.wording): \(o.calls)")
+            XCTAssertEqual(o.status, 0, "\(o.wording): " + o.stderr + o.stdout)
+            XCTAssertEqual(o.calls.filter { $0.hasPrefix("defaults") }, expected, o.wording)
+            XCTAssertTrue(o.stdout.contains("Checking App Nap settings of agent apps"), "\(o.wording): " + o.stdout)
+            XCTAssertTrue(o.stdout.contains("none of the \(expected.count) agent apps checked has NSAppSleepDisabled set"), "\(o.wording): " + o.stdout)
+            XCTAssertFalse(o.stdout.contains("could not read NSAppSleepDisabled"), "\(o.wording): " + o.stdout)
+            XCTAssertFalse(o.stdout.contains("defaults delete"), "\(o.wording): " + o.stdout)
         }
     }
 
@@ -1759,24 +1800,40 @@ final class RecoveryScriptTests: XCTestCase {
     /// the copy its LaunchAgent runs). Here that copy is a stand-in that
     /// records its run.
     func testUninstallUsesTheInstalledBackstopWhenTheAppDoesNotDeclareTheVersion() throws {
+        struct Case: Sendable { let version: String?; let sealed: Bool }
+        struct Outcome: Sendable {
+            let label: String
+            let status: Int32
+            let stdout: String
+            let stderr: String
+            let calls: [String]
+            let copyPath: String
+        }
+        var cases: [Case] = []
         for version in [nil, "2"] as [String?] {
             for sealed in [true, false] {
-                let f = try ScriptFixture()
-                defer { f.destroy() }
-                try f.installMachinery()
-                try ScriptFixture.infoPlist(resumeFrozenVersion: version).write(to: f.appInfo, atomically: true, encoding: .utf8)
-                let copy = sealed ? f.installedBackstop : f.legacyBackstop
-                if !sealed { try FileManager.default.removeItem(at: f.installedBackstop) }
-                try TestScripts.write("printf 'installed backstop %s\\n' \"$*\" >> '\(f.callsLog.path)'\n", to: copy, executable: false)
-                try f.writeState(#"{"sleepDisabledByUs":false,"lowPowerSetByUs":false,"frozenProcesses":[],"dockerFrozen":false}"#)
-
-                let r = try f.run(f.uninstall)
-
-                let label = "\(version ?? "no key"), \(sealed ? "sealed" : "legacy") copy"
-                XCTAssertEqual(r.status, 0, "\(label): \(r.stderr)")
-                XCTAssertTrue(f.calls().contains("installed backstop --force"), "\(label): \(f.calls())")
-                XCTAssertTrue(r.stdout.contains("does not declare InsomniaResumeFrozenVersion 1; using the backstop installed with it, \(copy.path)"), "\(label): \(r.stdout)")
+                cases.append(Case(version: version, sealed: sealed))
             }
+        }
+        let outcomes = try runConcurrently(cases) { c -> Outcome in
+            let f = try ScriptFixture()
+            defer { f.destroy() }
+            try f.installMachinery()
+            try ScriptFixture.infoPlist(resumeFrozenVersion: c.version).write(to: f.appInfo, atomically: true, encoding: .utf8)
+            let copy = c.sealed ? f.installedBackstop : f.legacyBackstop
+            if !c.sealed { try FileManager.default.removeItem(at: f.installedBackstop) }
+            try TestScripts.write("printf 'installed backstop %s\\n' \"$*\" >> '\(f.callsLog.path)'\n", to: copy, executable: false)
+            try f.writeState(#"{"sleepDisabledByUs":false,"lowPowerSetByUs":false,"frozenProcesses":[],"dockerFrozen":false}"#)
+
+            let r = try f.run(f.uninstall)
+            let label = "\(c.version ?? "no key"), \(c.sealed ? "sealed" : "legacy") copy"
+            return Outcome(label: label, status: r.status, stdout: r.stdout, stderr: r.stderr, calls: f.calls(), copyPath: copy.path)
+        }
+        for o in outcomes {
+            XCTAssertFalse(o.calls.contains("codesign BAD-REQUIREMENT"), "\(o.label): \(o.calls)")
+            XCTAssertEqual(o.status, 0, "\(o.label): \(o.stderr)")
+            XCTAssertTrue(o.calls.contains("installed backstop --force"), "\(o.label): \(o.calls)")
+            XCTAssertTrue(o.stdout.contains("does not declare InsomniaResumeFrozenVersion 1; using the backstop installed with it, \(o.copyPath)"), "\(o.label): \(o.stdout)")
         }
     }
 
@@ -1786,7 +1843,17 @@ final class RecoveryScriptTests: XCTestCase {
     /// present (stand-ins, sealed and legacy, that must not run) and with
     /// no installed copy.
     func testUninstallUsesTheCheckoutBackstopWhenTheAppDeclaresTheVersion() throws {
-        for installedCopy in [true, false] {
+        struct Outcome: Sendable {
+            let label: String
+            let status: Int32
+            let stderr: String
+            let log: String
+            let calls: [String]
+            let bootUUID: String
+            let appExists: Bool
+            let stateExists: Bool
+        }
+        let outcomes = try runConcurrently([true, false]) { installedCopy -> Outcome in
             let f = try ScriptFixture()
             defer { f.destroy() }
             try f.installMachinery()
@@ -1797,16 +1864,19 @@ final class RecoveryScriptTests: XCTestCase {
             } else {
                 try FileManager.default.removeItem(at: f.installedBackstop)
             }
-            try writeFrozenEntryForUninstall(f)
+            try Self.writeFrozenEntryForUninstall(f)
 
             let r = try f.run(f.uninstall)
-
             let label = installedCopy ? "installed copy" : "no installed copy"
-            XCTAssertEqual(r.status, 0, "\(label): \(r.stderr) \(f.log())")
-            XCTAssertFalse(f.calls().contains("installed backstop --force"), "\(label): \(f.calls())")
-            XCTAssertTrue(f.calls().contains("Insomnia --resume-frozen 2 < 5311 1789388423 11 \(f.bootUUID)"), "\(label): \(f.calls())")
-            XCTAssertFalse(f.exists(f.app), label)
-            XCTAssertFalse(f.exists(f.state), label)
+            return Outcome(label: label, status: r.status, stderr: r.stderr, log: f.log(), calls: f.calls(), bootUUID: f.bootUUID, appExists: f.exists(f.app), stateExists: f.exists(f.state))
+        }
+        for o in outcomes {
+            XCTAssertFalse(o.calls.contains("codesign BAD-REQUIREMENT"), "\(o.label): \(o.calls)")
+            XCTAssertEqual(o.status, 0, "\(o.label): \(o.stderr) \(o.log)")
+            XCTAssertFalse(o.calls.contains("installed backstop --force"), "\(o.label): \(o.calls)")
+            XCTAssertTrue(o.calls.contains("Insomnia --resume-frozen 2 < 5311 1789388423 11 \(o.bootUUID)"), "\(o.label): \(o.calls)")
+            XCTAssertFalse(o.appExists, o.label)
+            XCTAssertFalse(o.stateExists, o.label)
         }
     }
 
@@ -1815,33 +1885,46 @@ final class RecoveryScriptTests: XCTestCase {
     /// same Info.plist, so it never runs the binary and keeps the frozen
     /// entry, and uninstall stops before removing anything.
     func testUninstallKeepsEverythingWhenTheAppDoesNotDeclareTheVersionAndNoCopyIsInstalled() throws {
-        for version in [nil, "2"] as [String?] {
+        struct Outcome: Sendable {
+            let label: String
+            let status: Int32
+            let stderr: String
+            let log: String
+            let calls: [String]
+            let appInfoPath: String
+            let frozenPids: [Int?]?
+            let keptMissing: [String]
+        }
+        let outcomes = try runConcurrently([nil, "2"] as [String?]) { version -> Outcome in
             let f = try ScriptFixture()
             defer { f.destroy() }
             try f.installMachinery()
             try ScriptFixture.infoPlist(resumeFrozenVersion: version).write(to: f.appInfo, atomically: true, encoding: .utf8)
             try FileManager.default.removeItem(at: f.installedBackstop)
-            try writeFrozenEntryForUninstall(f)
+            try Self.writeFrozenEntryForUninstall(f)
 
             let r = try f.run(f.uninstall)
-
-            let label = version ?? "no key"
-            XCTAssertNotEqual(r.status, 0, label)
-            XCTAssertEqual(f.calls().filter { $0.hasPrefix("Insomnia ") }, [], "\(label): the binary ran")
-            XCTAssertTrue(f.log().contains("pid 5311 needs the app binary for its microsecond identity check, but \(f.appInfo.path) declares InsomniaResumeFrozenVersion"), "\(label): \(f.log())")
-            XCTAssertTrue(r.stderr.contains("Uninstall stopped BEFORE removing anything"), "\(label): \(r.stderr)")
-            XCTAssertTrue(r.stderr.contains("frozen processes are still journaled"), "\(label): \(r.stderr)")
-            let entries = try XCTUnwrap(f.stateJSON()["frozenProcesses"] as? [[String: Any]], label)
-            XCTAssertEqual(entries.map { $0["pid"] as? Int }, [5311], label)
-            for kept in [f.app, f.plist, f.sudoers, f.session] {
-                XCTAssertTrue(f.exists(kept), "\(label): \(kept.lastPathComponent) was removed")
-            }
+            let entries = try f.stateJSON()["frozenProcesses"] as? [[String: Any]]
+            let pids = entries?.map { $0["pid"] as? Int }
+            let missing = [f.app, f.plist, f.sudoers, f.session].filter { !f.exists($0) }.map(\.lastPathComponent)
+            return Outcome(label: version ?? "no key", status: r.status, stderr: r.stderr, log: f.log(), calls: f.calls(), appInfoPath: f.appInfo.path, frozenPids: pids, keptMissing: missing)
+        }
+        for o in outcomes {
+            XCTAssertFalse(o.calls.contains("codesign BAD-REQUIREMENT"), "\(o.label): \(o.calls)")
+            XCTAssertNotEqual(o.status, 0, o.label)
+            XCTAssertEqual(o.calls.filter { $0.hasPrefix("Insomnia ") }, [], "\(o.label): the binary ran")
+            XCTAssertTrue(o.log.contains("pid 5311 needs the app binary for its microsecond identity check, but \(o.appInfoPath) declares InsomniaResumeFrozenVersion"), "\(o.label): \(o.log)")
+            XCTAssertTrue(o.stderr.contains("Uninstall stopped BEFORE removing anything"), "\(o.label): \(o.stderr)")
+            XCTAssertTrue(o.stderr.contains("frozen processes are still journaled"), "\(o.label): \(o.stderr)")
+            let pids = try XCTUnwrap(o.frozenPids, o.label)
+            XCTAssertEqual(pids, [5311], o.label)
+            XCTAssertEqual(o.keptMissing, [], "\(o.label): removed \(o.keptMissing)")
         }
     }
 
     /// An expired session and one frozen entry with a microsecond identity,
     /// for the uninstall tests above.
-    private func writeFrozenEntryForUninstall(_ f: ScriptFixture) throws {
+    private static func writeFrozenEntryForUninstall(_ f: ScriptFixture) throws {
         try f.writeSession(endsAt: Date(timeIntervalSinceNow: -60))
         try f.writeState("""
         {"sleepDisabledByUs":false,"lowPowerSetByUs":false,"dockerFrozen":false,
@@ -1937,7 +2020,7 @@ final class RecoveryScriptTests: XCTestCase {
         XCTAssertTrue(fx.exists(fx.lock), "the lock file is the documented leftover")
         XCTAssertEqual(try fx.contents(of: fx.home), [".recovery.lock"], "nothing but the lock remains")
         XCTAssertTrue(fx.exists(fx.appsDir))
-        XCTAssertTrue(fx.exists(fx.bin), "nothing outside the Insomnia tree is deleted")
+        XCTAssertTrue(fx.exists(fx.fakeInsomnia), "nothing outside the Insomnia tree is deleted")
     }
 
     func testUninstallPurgeNeverDeletesFilesItDidNotCreate() throws {
@@ -2007,29 +2090,57 @@ final class RecoveryScriptTests: XCTestCase {
     /// unloaded, like the bundle: an uninstall that stops for an unresolved
     /// journal or a job launchd still lists leaves every one of them.
     func testUninstallKeepsTheInstallersLeftoversWhenItStopsBeforeRemoving() throws {
-        for stop in ["recovery fails", "agent still loaded"] {
-            fx.destroy()
-            fx = try ScriptFixture()
-            try fx.installMachinery()
-            try fx.writeState(#"{"sleepDisabledByUs":true,"lowPowerSetByUs":false,"frozenProcesses":[],"dockerFrozen":false}"#)
-            let leftovers = try writeInstallerLeftovers()
-            fx.setMode("kill.fail", "4242 4343")   // every staging run is gone
+        struct Outcome: Sendable {
+            let stop: String
+            let status: Int32
+            let stdout: String
+            let stderr: String
+            let appsAfter: [String]
+            let expectedApps: [String]
+            let launchAgentsAfter: [String]
+            let launchAgentsBefore: [String]
+            let stagedAfter: [String]
+            let stagedBefore: [String]
+            let calls: [String]
+        }
+        let outcomes = try runConcurrently(["recovery fails", "agent still loaded"]) { stop -> Outcome in
+            let f = try ScriptFixture()
+            defer { f.destroy() }
+            try f.installMachinery()
+            try f.writeState(#"{"sleepDisabledByUs":true,"lowPowerSetByUs":false,"frozenProcesses":[],"dockerFrozen":false}"#)
+            let leftovers = try Self.writeInstallerLeftovers(in: f)
+            f.setMode("kill.fail", "4242 4343")   // every staging run is gone
             if stop == "recovery fails" {
-                fx.setMode("sudo", "fail")
+                f.setMode("sudo", "fail")
             } else {
-                fx.setMode("launchctl", "bootout-fails-still-loaded")
+                f.setMode("launchctl", "bootout-fails-still-loaded")
             }
-            let launchAgents = fx.plist.deletingLastPathComponent()
-            let before = try fx.contents(of: launchAgents)
-            let staged = try fx.contents(of: launchAgents.appendingPathComponent(".com.insomnia.backstop.staging"))
+            let launchAgents = f.plist.deletingLastPathComponent()
+            let before = try f.contents(of: launchAgents)
+            let staged = try f.contents(of: launchAgents.appendingPathComponent(".com.insomnia.backstop.staging"))
 
-            let r = try fx.run(fx.uninstall)
-
-            XCTAssertEqual(r.status, 1, "\(stop): \(r.stderr + r.stdout)")
-            XCTAssertEqual(try fx.contents(of: fx.appsDir), (leftovers.removable + leftovers.keptInApps + ["Insomnia.app"]).sorted(), stop)
-            XCTAssertEqual(try fx.contents(of: launchAgents), before, stop)
-            XCTAssertEqual(try fx.contents(of: launchAgents.appendingPathComponent(".com.insomnia.backstop.staging")), staged, stop)
-            XCTAssertFalse(fx.calls().contains { $0.hasPrefix("kill ") }, "\(stop): \(fx.calls())")
+            let r = try f.run(f.uninstall)
+            return Outcome(
+                stop: stop,
+                status: r.status,
+                stdout: r.stdout,
+                stderr: r.stderr,
+                appsAfter: try f.contents(of: f.appsDir),
+                expectedApps: (leftovers.removable + leftovers.keptInApps + ["Insomnia.app"]).sorted(),
+                launchAgentsAfter: try f.contents(of: launchAgents),
+                launchAgentsBefore: before,
+                stagedAfter: try f.contents(of: launchAgents.appendingPathComponent(".com.insomnia.backstop.staging")),
+                stagedBefore: staged,
+                calls: f.calls()
+            )
+        }
+        for o in outcomes {
+            XCTAssertFalse(o.calls.contains("codesign BAD-REQUIREMENT"), "\(o.stop): \(o.calls)")
+            XCTAssertEqual(o.status, 1, "\(o.stop): \(o.stderr + o.stdout)")
+            XCTAssertEqual(o.appsAfter, o.expectedApps, o.stop)
+            XCTAssertEqual(o.launchAgentsAfter, o.launchAgentsBefore, o.stop)
+            XCTAssertEqual(o.stagedAfter, o.stagedBefore, o.stop)
+            XCTAssertFalse(o.calls.contains { $0.hasPrefix("kill ") }, "\(o.stop): \(o.calls)")
         }
     }
 
@@ -2039,19 +2150,23 @@ final class RecoveryScriptTests: XCTestCase {
     /// directory: candidate plists of install.sh, of the app and of older
     /// builds, plus another agent's plist and a stray file.
     private func writeInstallerLeftovers() throws -> (removable: [String], keptInApps: [String], linkTarget: URL) {
+        try Self.writeInstallerLeftovers(in: fx)
+    }
+
+    private static func writeInstallerLeftovers(in f: ScriptFixture) throws -> (removable: [String], keptInApps: [String], linkTarget: URL) {
         let removable = [".Insomnia.app.previous", ".Insomnia.app.staging.4242.AAAAAA"]
         let live = ".Insomnia.app.staging.4343.BBBBBB"
         let unlike = [".Insomnia.app.staging.4242", ".Insomnia.app.staging.4242.AAAAAA.old", ".Insomnia.app.staging.x4242.AAAAAA",
                       ".Insomnia.app.previous.old", "Other.app", ".Other.app.previous"]
         let link = ".Insomnia.app.staging.4242.CCCCCC"
         for name in removable + [live] + unlike {
-            try fx.writeBundle(at: fx.appsDir.appendingPathComponent(name).appendingPathComponent("Insomnia.app"), marker: "left")
+            try f.writeBundle(at: f.appsDir.appendingPathComponent(name).appendingPathComponent("Insomnia.app"), marker: "left")
         }
-        let elsewhere = fx.root.appendingPathComponent("elsewhere", isDirectory: true)
-        try fx.writeBundle(at: elsewhere.appendingPathComponent("Insomnia.app"), marker: "not the installer's")
-        try FileManager.default.createSymbolicLink(at: fx.appsDir.appendingPathComponent(link), withDestinationURL: elsewhere)
+        let elsewhere = f.root.appendingPathComponent("elsewhere", isDirectory: true)
+        try f.writeBundle(at: elsewhere.appendingPathComponent("Insomnia.app"), marker: "not the installer's")
+        try FileManager.default.createSymbolicLink(at: f.appsDir.appendingPathComponent(link), withDestinationURL: elsewhere)
 
-        let launchAgents = fx.plist.deletingLastPathComponent()
+        let launchAgents = f.plist.deletingLastPathComponent()
         let staging = launchAgents.appendingPathComponent(".com.insomnia.backstop.staging", isDirectory: true)
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
         for url in [staging.appendingPathComponent("com.insomnia.backstop.candidate-4242.plist"),
@@ -2122,28 +2237,54 @@ final class RecoveryScriptTests: XCTestCase {
     /// it, and in a zip folder unpacked inside a checkout, which has
     /// Package.swift above it but is not scripts/.
     func testUninstallFromAZipRunsTheSealedCopyNotABackstopPlantedBesideIt() throws {
-        for folder in ["shared-tmp/Insomnia-0.1.0-macos", "shared-tmp/scripts", "repo/Insomnia-0.1.0-macos"] {
-            fx.destroy()
-            fx = try ScriptFixture()
-            try fx.installMachinery()
-            try fx.writeState(#"{"sleepDisabledByUs":false,"lowPowerSetByUs":false,"frozenProcesses":[],"dockerFrozen":false}"#)
-            try fx.writeMarkerBackstop(at: fx.installedBackstop, name: "sealed")
-            let unpacked = fx.root.appendingPathComponent(folder, isDirectory: true)
+        struct Outcome: Sendable {
+            let folder: String
+            let status: Int32
+            let stdout: String
+            let stderr: String
+            let calls: [String]
+            let installedBackstopPath: String
+            let plantedPath: String
+            let unpackedPath: String
+            let appPath: String
+            let appExists: Bool
+        }
+        let outcomes = try runConcurrently(["shared-tmp/Insomnia-0.1.0-macos", "shared-tmp/scripts", "repo/Insomnia-0.1.0-macos"]) { folder -> Outcome in
+            let f = try ScriptFixture()
+            defer { f.destroy() }
+            try f.installMachinery()
+            try f.writeState(#"{"sleepDisabledByUs":false,"lowPowerSetByUs":false,"frozenProcesses":[],"dockerFrozen":false}"#)
+            try f.writeMarkerBackstop(at: f.installedBackstop, name: "sealed")
+            let unpacked = f.root.appendingPathComponent(folder, isDirectory: true)
             try FileManager.default.createDirectory(at: unpacked, withIntermediateDirectories: true)
-            try FileManager.default.copyItem(at: fx.uninstall, to: unpacked.appendingPathComponent("uninstall.sh"))
+            try FileManager.default.copyItem(at: f.uninstall, to: unpacked.appendingPathComponent("uninstall.sh"))
             let planted = unpacked.appendingPathComponent("backstop.sh")
-            try fx.writeMarkerBackstop(at: planted, name: "planted")
+            try f.writeMarkerBackstop(at: planted, name: "planted")
 
-            let r = try fx.run(unpacked.appendingPathComponent("uninstall.sh"))
-
-            XCTAssertEqual(r.status, 0, "\(folder): " + r.stderr + r.stdout)
-            XCTAssertEqual(fx.calls().filter { $0.hasPrefix("backstop ") }, ["backstop sealed --force"], "\(folder): \(fx.calls())")
-            XCTAssertTrue(r.stdout.contains("using \(fx.installedBackstop.path)"), r.stdout)
-            XCTAssertTrue(r.stderr.contains("not running \(planted.path): \(unpacked.path) is not the scripts folder of a source checkout"), r.stderr)
-            let verify = try XCTUnwrap(fx.calls().firstIndex(of: "codesign --verify --strict \(fx.app.path)"), "the sealed copy is verified: \(fx.calls())")
-            let ran = try XCTUnwrap(fx.calls().firstIndex(of: "backstop sealed --force"))
-            XCTAssertLessThan(verify, ran, "verified before it runs: \(fx.calls())")
-            XCTAssertFalse(fx.exists(fx.app))
+            let r = try f.run(unpacked.appendingPathComponent("uninstall.sh"))
+            return Outcome(
+                folder: folder,
+                status: r.status,
+                stdout: r.stdout,
+                stderr: r.stderr,
+                calls: f.calls(),
+                installedBackstopPath: f.installedBackstop.path,
+                plantedPath: planted.path,
+                unpackedPath: unpacked.path,
+                appPath: f.app.path,
+                appExists: f.exists(f.app)
+            )
+        }
+        for o in outcomes {
+            XCTAssertFalse(o.calls.contains("codesign BAD-REQUIREMENT"), "\(o.folder): \(o.calls)")
+            XCTAssertEqual(o.status, 0, "\(o.folder): " + o.stderr + o.stdout)
+            XCTAssertEqual(o.calls.filter { $0.hasPrefix("backstop ") }, ["backstop sealed --force"], "\(o.folder): \(o.calls)")
+            XCTAssertTrue(o.stdout.contains("using \(o.installedBackstopPath)"), o.stdout)
+            XCTAssertTrue(o.stderr.contains("not running \(o.plantedPath): \(o.unpackedPath) is not the scripts folder of a source checkout"), o.stderr)
+            let verify = try XCTUnwrap(o.calls.firstIndex(of: "codesign --verify --strict \(o.appPath)"), "the sealed copy is verified: \(o.calls)")
+            let ran = try XCTUnwrap(o.calls.firstIndex(of: "backstop sealed --force"))
+            XCTAssertLessThan(verify, ran, "verified before it runs: \(o.calls)")
+            XCTAssertFalse(o.appExists)
         }
     }
 
@@ -2465,19 +2606,36 @@ final class RecoveryScriptTests: XCTestCase {
             #"{"sleepDisabledByUs":false,"appNapOverrides":[{"previous":true}]}"#,
             #"{"sleepDisabledByUs":false,"appNapOverrides":[{"bundleId":"com.google.Chrome","previous":"yes"}]}"#,
         ] + Self.corruptOutputJournals
-        for json in corrupt {
+        struct Outcome: Sendable {
+            let json: String
+            let status: Int32
+            let calls: [String]
+            let stateText: String
+            let sessionExists: Bool
+            let log: String
+        }
+        let outcomes = try runConcurrently(corrupt) { json -> Outcome in
             let f = try ScriptFixture()
             defer { f.destroy() }
             try f.writeSession(endsAt: Date(timeIntervalSinceNow: -60))
             try f.writeState(json)
 
             let r = try f.run(f.backstop)
-
-            XCTAssertNotEqual(r.status, 0, json)
-            XCTAssertEqual(f.calls(), [], "no privileged command for \(json)")
-            XCTAssertEqual(try String(contentsOf: f.state, encoding: .utf8), json, "evidence kept for \(json)")
-            XCTAssertTrue(f.exists(f.session), json)
-            XCTAssertTrue(f.log().contains("malformed"), f.log())
+            return Outcome(
+                json: json,
+                status: r.status,
+                calls: f.calls(),
+                stateText: try String(contentsOf: f.state, encoding: .utf8),
+                sessionExists: f.exists(f.session),
+                log: f.log()
+            )
+        }
+        for o in outcomes {
+            XCTAssertNotEqual(o.status, 0, o.json)
+            XCTAssertEqual(o.calls, [], "no privileged command for \(o.json)")
+            XCTAssertEqual(o.stateText, o.json, "evidence kept for \(o.json)")
+            XCTAssertTrue(o.sessionExists, o.json)
+            XCTAssertTrue(o.log.contains("malformed"), o.log)
         }
     }
 
@@ -2531,14 +2689,25 @@ final class RecoveryScriptTests: XCTestCase {
     }
 
     func testUninstallRejectsTypedCorruptJournalEvenWhenBackstopExitsZero() throws {
-        for json in [
+        let cases = [
             "[]",
             #"{"sleepDisabledByUs":"true"}"#,
             #"{"sleepDisabledByUs":false,"frozenProcesses":"garbage"}"#,
             #"{"sleepDisabledByUs":false,"savedDisplayBrightness":"bright"}"#,
             #"{"sleepDisabledByUs":false,"savedDisplayBrightness":0.5,"displayRestoreRefused":"yes"}"#,
             #"{"sleepDisabledByUs":false,"appNapOverrides":[{"previous":true}]}"#,
-        ] + Self.corruptOutputJournals {
+        ] + Self.corruptOutputJournals
+        struct Outcome: Sendable {
+            let json: String
+            let status: Int32
+            let stderr: String
+            let plistExists: Bool
+            let sudoersExists: Bool
+            let appExists: Bool
+            let stateText: String
+            let badRequirement: Bool
+        }
+        let outcomes = try runConcurrently(cases) { json -> Outcome in
             let f = try ScriptFixture()
             defer { f.destroy() }
             try f.installMachinery()
@@ -2546,13 +2715,25 @@ final class RecoveryScriptTests: XCTestCase {
             try f.writeState(json)
 
             let r = try f.run(f.uninstall, ["--purge"])
-
-            XCTAssertNotEqual(r.status, 0, json)
-            XCTAssertTrue(f.exists(f.plist), json)
-            XCTAssertTrue(f.exists(f.sudoers), json)
-            XCTAssertTrue(f.exists(f.app), json)
-            XCTAssertEqual(try String(contentsOf: f.state, encoding: .utf8), json)
-            XCTAssertTrue(r.stderr.contains("malformed") || r.stderr.contains("not a JSON object"), r.stderr)
+            return Outcome(
+                json: json,
+                status: r.status,
+                stderr: r.stderr,
+                plistExists: f.exists(f.plist),
+                sudoersExists: f.exists(f.sudoers),
+                appExists: f.exists(f.app),
+                stateText: try String(contentsOf: f.state, encoding: .utf8),
+                badRequirement: f.calls().contains("codesign BAD-REQUIREMENT")
+            )
+        }
+        for o in outcomes {
+            XCTAssertFalse(o.badRequirement, o.json)
+            XCTAssertNotEqual(o.status, 0, o.json)
+            XCTAssertTrue(o.plistExists, o.json)
+            XCTAssertTrue(o.sudoersExists, o.json)
+            XCTAssertTrue(o.appExists, o.json)
+            XCTAssertEqual(o.stateText, o.json)
+            XCTAssertTrue(o.stderr.contains("malformed") || o.stderr.contains("not a JSON object"), o.stderr)
         }
     }
 
@@ -2646,22 +2827,46 @@ final class RecoveryScriptTests: XCTestCase {
     /// session kept, and the log names the key. The app's decoder refuses
     /// each of these journals too.
     func testMalformedKeptDisplayRecordsAreRejectedByBackstopWithoutCommands() throws {
-        for (problem, record) in Self.malformedKeptDisplayRecords {
-            let json = Self.keptDisplayJournal(record)
-            XCTAssertThrowsError(try Store.makeDecoder().decode(RuntimeState.self, from: Data(json.utf8)), "the app refuses \(json)")
+        struct Case: Sendable { let problem: String; let json: String }
+        struct Outcome: Sendable {
+            let problem: String
+            let json: String
+            let status: Int32
+            let calls: [String]
+            let statePath: String
+            let stateText: String
+            let sessionExists: Bool
+            let log: String
+        }
+        let cases = Self.malformedKeptDisplayRecords.map { Case(problem: $0.problem, json: Self.keptDisplayJournal($0.json)) }
+        for c in cases {
+            XCTAssertThrowsError(try Store.makeDecoder().decode(RuntimeState.self, from: Data(c.json.utf8)), "the app refuses \(c.json)")
+        }
+        let outcomes = try runConcurrently(cases) { c -> Outcome in
             let f = try ScriptFixture()
             defer { f.destroy() }
             try f.writeSession(endsAt: Date(timeIntervalSinceNow: -60))
-            try f.writeState(json)
+            try f.writeState(c.json)
 
             let r = try f.run(f.backstop)
-
-            XCTAssertNotEqual(r.status, 0, json)
-            XCTAssertEqual(f.calls(), [], "no privileged command for \(json)")
-            XCTAssertEqual(try String(contentsOf: f.state, encoding: .utf8), json, "evidence kept for \(json)")
-            XCTAssertTrue(f.exists(f.session), json)
-            XCTAssertTrue(f.log().contains("\(f.state.path): \(problem)"), "\(json): \(f.log())")
-            XCTAssertTrue(f.log().contains("is unreadable or malformed; nothing undone, evidence kept"), f.log())
+            return Outcome(
+                problem: c.problem,
+                json: c.json,
+                status: r.status,
+                calls: f.calls(),
+                statePath: f.state.path,
+                stateText: try String(contentsOf: f.state, encoding: .utf8),
+                sessionExists: f.exists(f.session),
+                log: f.log()
+            )
+        }
+        for o in outcomes {
+            XCTAssertNotEqual(o.status, 0, o.json)
+            XCTAssertEqual(o.calls, [], "no privileged command for \(o.json)")
+            XCTAssertEqual(o.stateText, o.json, "evidence kept for \(o.json)")
+            XCTAssertTrue(o.sessionExists, o.json)
+            XCTAssertTrue(o.log.contains("\(o.statePath): \(o.problem)"), "\(o.json): \(o.log)")
+            XCTAssertTrue(o.log.contains("is unreadable or malformed; nothing undone, evidence kept"), o.log)
         }
     }
 
@@ -2671,44 +2876,78 @@ final class RecoveryScriptTests: XCTestCase {
     /// published journal still decodes in the app and passes the check on
     /// the next run.
     func testValidKeptDisplayRecordsAreKeptForTheApp() throws {
-        for records in Self.validKeptDisplayRecords {
-            let json = Self.keptDisplayJournal(records)
-            let before = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
-            let decodedBefore = try Store.makeDecoder().decode(RuntimeState.self, from: Data(json.utf8))
+        struct Outcome: Sendable {
+            let json: String
+            let status: Int32
+            let stderr: String
+            let logAfterFirst: String
+            let callsAfterFirst: [String]
+            let fakePmset: String
+            let bootUUID: String
+            let published: Data
+            let againStatus: Int32
+            let againStderr: String
+            let callsAfterSecondCount: Int
+            let logAfterSecond: String
+            let stateAfterSecond: Data
+        }
+        let jsons = Self.validKeptDisplayRecords.map { Self.keptDisplayJournal($0) }
+        let outcomes = try runConcurrently(jsons) { json -> Outcome in
             let f = try ScriptFixture()
             defer { f.destroy() }
             try f.writeSession(endsAt: Date(timeIntervalSinceNow: -60))
             try f.writeState(json)
 
             let r = try f.run(f.backstop)
+            let callsAfterFirst = f.calls()
+            let logAfterFirst = f.log()
+            let published = try Data(contentsOf: f.state)
 
-            XCTAssertEqual(r.status, 0, json + r.stderr + f.log())
-            XCTAssertEqual(f.calls(), [
-                "sudo -n \(f.fakePmset) -a disablesleep 0",
-                "sudo -n \(f.fakePmset) -b lowpowermode 0",
-            ], json)
-            let after = try f.stateJSON()
-            XCTAssertEqual(after["lowPowerSetByUs"] as? Bool, false, json)
+            let again = try f.run(f.backstop)
+            return Outcome(
+                json: json,
+                status: r.status,
+                stderr: r.stderr,
+                logAfterFirst: logAfterFirst,
+                callsAfterFirst: callsAfterFirst,
+                fakePmset: f.fakePmset,
+                bootUUID: f.bootUUID,
+                published: published,
+                againStatus: again.status,
+                againStderr: again.stderr,
+                callsAfterSecondCount: f.calls().count,
+                logAfterSecond: f.log(),
+                stateAfterSecond: try Data(contentsOf: f.state)
+            )
+        }
+        for o in outcomes {
+            let before = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(o.json.utf8)) as? [String: Any])
+            let decodedBefore = try Store.makeDecoder().decode(RuntimeState.self, from: Data(o.json.utf8))
+            XCTAssertEqual(o.status, 0, o.json + o.stderr + o.logAfterFirst)
+            XCTAssertEqual(o.callsAfterFirst, [
+                "sudo -n \(o.fakePmset) -a disablesleep 0",
+                "sudo -n \(o.fakePmset) -b lowpowermode 0",
+            ], o.json)
+            let after = try XCTUnwrap(JSONSerialization.jsonObject(with: o.published) as? [String: Any])
+            XCTAssertEqual(after["lowPowerSetByUs"] as? Bool, false, o.json)
             let stamped = decodedBefore.keptDisplayUnderLowPower != nil
             for key in Self.keptDisplayRecordKeys + ["savedDisplayBrightness", "displayRestoreRefused"] {
                 if stamped, key == "keptDisplayUnderLowPowerBoot" {
-                    XCTAssertEqual(after[key] as? String, f.bootUUID, "\(key) in \(json)")
+                    XCTAssertEqual(after[key] as? String, o.bootUUID, "\(key) in \(o.json)")
                 } else {
-                    XCTAssertEqual(after[key] as? NSObject, before[key] as? NSObject, "\(key) in \(json)")
+                    XCTAssertEqual(after[key] as? NSObject, before[key] as? NSObject, "\(key) in \(o.json)")
                 }
             }
-            let published = try Data(contentsOf: f.state)
-            let decoded = try Store.makeDecoder().decode(RuntimeState.self, from: published)
-            XCTAssertEqual(decoded.keptDisplayUnderLowPower, decodedBefore.keptDisplayUnderLowPower, json)
-            XCTAssertEqual(decoded.keptDisplayUnderLowPowerBoot, stamped ? f.bootUUID : decodedBefore.keptDisplayUnderLowPowerBoot, json)
-            XCTAssertEqual(decoded.keptDisplayReadLit, decodedBefore.keptDisplayReadLit, json)
-            XCTAssertEqual(decoded.displayRestoredUnderLowPower, decodedBefore.displayRestoredUnderLowPower, json)
+            let decoded = try Store.makeDecoder().decode(RuntimeState.self, from: o.published)
+            XCTAssertEqual(decoded.keptDisplayUnderLowPower, decodedBefore.keptDisplayUnderLowPower, o.json)
+            XCTAssertEqual(decoded.keptDisplayUnderLowPowerBoot, stamped ? o.bootUUID : decodedBefore.keptDisplayUnderLowPowerBoot, o.json)
+            XCTAssertEqual(decoded.keptDisplayReadLit, decodedBefore.keptDisplayReadLit, o.json)
+            XCTAssertEqual(decoded.displayRestoredUnderLowPower, decodedBefore.displayRestoredUnderLowPower, o.json)
 
-            let again = try f.run(f.backstop)
-            XCTAssertEqual(again.status, 0, json + again.stderr + f.log())
-            XCTAssertEqual(f.calls().count, 2, json)
-            XCTAssertFalse(f.log().contains("malformed"), f.log())
-            XCTAssertEqual(try Data(contentsOf: f.state), published, "a clean journal is not rewritten: \(json)")
+            XCTAssertEqual(o.againStatus, 0, o.json + o.againStderr + o.logAfterSecond)
+            XCTAssertEqual(o.callsAfterSecondCount, 2, o.json)
+            XCTAssertFalse(o.logAfterSecond.contains("malformed"), o.logAfterSecond)
+            XCTAssertEqual(o.stateAfterSecond, o.published, "a clean journal is not rewritten: \(o.json)")
         }
     }
 
@@ -2716,24 +2955,49 @@ final class RecoveryScriptTests: XCTestCase {
     /// decode stops it with everything in place, even when the backstop
     /// exits 0.
     func testUninstallRejectsMalformedKeptDisplayRecordsEvenWhenBackstopExitsZero() throws {
-        for (problem, record) in Self.malformedKeptDisplayRecords {
-            let json = Self.keptDisplayJournal(record, ours: false)
+        struct Case: Sendable { let problem: String; let json: String }
+        struct Outcome: Sendable {
+            let problem: String
+            let json: String
+            let status: Int32
+            let stderr: String
+            let plistExists: Bool
+            let sudoersExists: Bool
+            let appExists: Bool
+            let stateText: String
+            let badRequirement: Bool
+        }
+        let cases = Self.malformedKeptDisplayRecords.map { Case(problem: $0.problem, json: Self.keptDisplayJournal($0.json, ours: false)) }
+        let outcomes = try runConcurrently(cases) { c -> Outcome in
             let f = try ScriptFixture()
             defer { f.destroy() }
             try f.installMachinery()
             try TestScripts.write("#!/bin/bash\nexit 0\n", to: f.backstop, executable: false)
-            try f.writeState(json)
+            try f.writeState(c.json)
 
             let r = try f.run(f.uninstall, ["--purge"])
-
-            XCTAssertNotEqual(r.status, 0, json)
-            XCTAssertTrue(f.exists(f.plist), json)
-            XCTAssertTrue(f.exists(f.sudoers), json)
-            XCTAssertTrue(f.exists(f.app), json)
-            XCTAssertEqual(try String(contentsOf: f.state, encoding: .utf8), json)
-            XCTAssertTrue(r.stderr.contains("state.json is malformed (unexpected shape)"), "\(json): \(r.stderr)")
-            XCTAssertTrue(r.stderr.contains(problem), "\(json): \(r.stderr)")
-            XCTAssertThrowsError(try Store.makeDecoder().decode(RuntimeState.self, from: Data(json.utf8)), "the app refuses \(json)")
+            return Outcome(
+                problem: c.problem,
+                json: c.json,
+                status: r.status,
+                stderr: r.stderr,
+                plistExists: f.exists(f.plist),
+                sudoersExists: f.exists(f.sudoers),
+                appExists: f.exists(f.app),
+                stateText: try String(contentsOf: f.state, encoding: .utf8),
+                badRequirement: f.calls().contains("codesign BAD-REQUIREMENT")
+            )
+        }
+        for o in outcomes {
+            XCTAssertFalse(o.badRequirement, o.json)
+            XCTAssertNotEqual(o.status, 0, o.json)
+            XCTAssertTrue(o.plistExists, o.json)
+            XCTAssertTrue(o.sudoersExists, o.json)
+            XCTAssertTrue(o.appExists, o.json)
+            XCTAssertEqual(o.stateText, o.json)
+            XCTAssertTrue(o.stderr.contains("state.json is malformed (unexpected shape)"), "\(o.json): \(o.stderr)")
+            XCTAssertTrue(o.stderr.contains(o.problem), "\(o.json): \(o.stderr)")
+            XCTAssertThrowsError(try Store.makeDecoder().decode(RuntimeState.self, from: Data(o.json.utf8)), "the app refuses \(o.json)")
         }
     }
 
@@ -2741,32 +3005,63 @@ final class RecoveryScriptTests: XCTestCase {
     /// the app decodes the journal, and both scripts refuse it before any
     /// command, with the bytes kept.
     func testDuplicatedKeptDisplayRecordsAreRefusedByBothScripts() throws {
-        for (problem, record) in Self.duplicatedKeptDisplayRecords {
-            let json = Self.keptDisplayJournal(record)
-            XCTAssertNoThrow(try Store.makeDecoder().decode(RuntimeState.self, from: Data(json.utf8)), "the app reads \(json)")
+        struct Case: Sendable { let problem: String; let json: String; let uninstallJson: String }
+        struct Outcome: Sendable {
+            let problem: String
+            let json: String
+            let backstopStatus: Int32
+            let backstopCalls: [String]
+            let backstopStateText: String
+            let backstopStatePath: String
+            let backstopLog: String
+            let uninstallStatus: Int32
+            let uninstallAppExists: Bool
+            let uninstallStderr: String
+            let uninstallBadRequirement: Bool
+        }
+        let cases = Self.duplicatedKeptDisplayRecords.map {
+            Case(problem: $0.problem, json: Self.keptDisplayJournal($0.json), uninstallJson: Self.keptDisplayJournal($0.json, ours: false))
+        }
+        for c in cases {
+            XCTAssertNoThrow(try Store.makeDecoder().decode(RuntimeState.self, from: Data(c.json.utf8)), "the app reads \(c.json)")
+        }
+        let outcomes = try runConcurrently(cases) { c -> Outcome in
             let f = try ScriptFixture()
             defer { f.destroy() }
             try f.writeSession(endsAt: Date(timeIntervalSinceNow: -60))
-            try f.writeState(json)
-
+            try f.writeState(c.json)
             let r = try f.run(f.backstop)
-
-            XCTAssertNotEqual(r.status, 0, json)
-            XCTAssertEqual(f.calls(), [], "no privileged command for \(json)")
-            XCTAssertEqual(try String(contentsOf: f.state, encoding: .utf8), json)
-            XCTAssertTrue(f.log().contains("\(f.state.path): \(problem)"), "\(json): \(f.log())")
 
             let u = try ScriptFixture()
             defer { u.destroy() }
             try u.installMachinery()
             try TestScripts.write("#!/bin/bash\nexit 0\n", to: u.backstop, executable: false)
-            try u.writeState(Self.keptDisplayJournal(record, ours: false))
-
+            try u.writeState(c.uninstallJson)
             let ur = try u.run(u.uninstall, ["--purge"])
 
-            XCTAssertNotEqual(ur.status, 0, json)
-            XCTAssertTrue(u.exists(u.app), json)
-            XCTAssertTrue(ur.stderr.contains(problem), "\(json): \(ur.stderr)")
+            return Outcome(
+                problem: c.problem,
+                json: c.json,
+                backstopStatus: r.status,
+                backstopCalls: f.calls(),
+                backstopStateText: try String(contentsOf: f.state, encoding: .utf8),
+                backstopStatePath: f.state.path,
+                backstopLog: f.log(),
+                uninstallStatus: ur.status,
+                uninstallAppExists: u.exists(u.app),
+                uninstallStderr: ur.stderr,
+                uninstallBadRequirement: u.calls().contains("codesign BAD-REQUIREMENT")
+            )
+        }
+        for o in outcomes {
+            XCTAssertNotEqual(o.backstopStatus, 0, o.json)
+            XCTAssertEqual(o.backstopCalls, [], "no privileged command for \(o.json)")
+            XCTAssertEqual(o.backstopStateText, o.json)
+            XCTAssertTrue(o.backstopLog.contains("\(o.backstopStatePath): \(o.problem)"), "\(o.json): \(o.backstopLog)")
+            XCTAssertFalse(o.uninstallBadRequirement, o.json)
+            XCTAssertNotEqual(o.uninstallStatus, 0, o.json)
+            XCTAssertTrue(o.uninstallAppExists, o.json)
+            XCTAssertTrue(o.uninstallStderr.contains(o.problem), "\(o.json): \(o.uninstallStderr)")
         }
     }
 
@@ -2775,17 +3070,33 @@ final class RecoveryScriptTests: XCTestCase {
     private func recordTextProblems(_ inputs: [(label: String, bytes: Data)], script: String = "backstop.sh") throws -> [String: String] {
         let f = try ScriptFixture()
         defer { f.destroy() }
+        let marker = "---INSOMNIA-RECORD-CASE---"
         let runner = f.root.appendingPathComponent("record-text-problems.sh")
-        try ("set -euo pipefail\n" + Self.recordTextProblemsSource(script) + "\nrecord_text_problems \"$1\"\n")
-            .write(to: runner, atomically: true, encoding: .utf8)
-        var printed: [String: String] = [:]
+        try ("""
+        set -euo pipefail
+        \(Self.recordTextProblemsSource(script))
+        for file in "$@"; do
+          printf '%s\\n' '\(marker)'
+          record_text_problems "$file"
+        done
+        """).write(to: runner, atomically: true, encoding: .utf8)
+        var files: [String] = []
+        files.reserveCapacity(inputs.count)
         for (i, input) in inputs.enumerated() {
             let file = f.root.appendingPathComponent("input.\(i)")
             try input.bytes.write(to: file)
-            let r = try f.run(runner, [file.path])
-            XCTAssertEqual(r.status, 0, "\(input.label): \(r.stderr)")
-            XCTAssertEqual(r.stderr, "", input.label)
-            printed[input.label] = r.stdout
+            files.append(file.path)
+        }
+        let r = try f.run(runner, files)
+        XCTAssertEqual(r.status, 0, "\(script): \(r.stderr)")
+        XCTAssertEqual(r.stderr, "", script)
+        let parts = r.stdout.components(separatedBy: "\(marker)\n")
+        XCTAssertEqual(parts.first, "", "\(script): unexpected output before first marker: \(r.stdout)")
+        let outputs = Array(parts.dropFirst())
+        XCTAssertEqual(outputs.count, inputs.count, "\(script): expected \(inputs.count) outputs, got \(outputs.count)")
+        var printed: [String: String] = [:]
+        for (input, output) in zip(inputs, outputs) {
+            printed[input.label] = output
         }
         return printed
     }
@@ -2883,8 +3194,18 @@ final class RecoveryScriptTests: XCTestCase {
     /// it completes past the kept entry, and state.json stays byte for byte
     /// with them, even with --purge.
     func testUninstallCompletesPastValidKeptDisplayRecordsAndKeepsThem() throws {
-        for records in Self.validKeptDisplayRecords {
-            let json = Self.keptDisplayJournal(records, ours: false)
+        struct Outcome: Sendable {
+            let json: String
+            let status: Int32
+            let stdout: String
+            let stderr: String
+            let plistExists: Bool
+            let appExists: Bool
+            let stateText: String
+            let badRequirement: Bool
+        }
+        let jsons = Self.validKeptDisplayRecords.map { Self.keptDisplayJournal($0, ours: false) }
+        let outcomes = try runConcurrently(jsons) { json -> Outcome in
             let f = try ScriptFixture()
             defer { f.destroy() }
             try f.installMachinery()
@@ -2892,12 +3213,24 @@ final class RecoveryScriptTests: XCTestCase {
             try f.writeState(json)
 
             let r = try f.run(f.uninstall, ["--purge"])
-
-            XCTAssertEqual(r.status, 0, json + r.stderr + r.stdout)
-            XCTAssertFalse(f.exists(f.plist), json)
-            XCTAssertFalse(f.exists(f.app), json)
-            XCTAssertEqual(try String(contentsOf: f.state, encoding: .utf8), json)
-            XCTAssertTrue(r.stdout.contains("  - display brightness 0.8"), r.stdout)
+            return Outcome(
+                json: json,
+                status: r.status,
+                stdout: r.stdout,
+                stderr: r.stderr,
+                plistExists: f.exists(f.plist),
+                appExists: f.exists(f.app),
+                stateText: try String(contentsOf: f.state, encoding: .utf8),
+                badRequirement: f.calls().contains("codesign BAD-REQUIREMENT")
+            )
+        }
+        for o in outcomes {
+            XCTAssertFalse(o.badRequirement, o.json)
+            XCTAssertEqual(o.status, 0, o.json + o.stderr + o.stdout)
+            XCTAssertFalse(o.plistExists, o.json)
+            XCTAssertFalse(o.appExists, o.json)
+            XCTAssertEqual(o.stateText, o.json)
+            XCTAssertTrue(o.stdout.contains("  - display brightness 0.8"), o.stdout)
         }
     }
 
@@ -2912,9 +3245,24 @@ final class RecoveryScriptTests: XCTestCase {
             #""keptDisplayReadLit":-1e-400,"keptDisplayReadLit":0.8"#,
             #""keptDisplayUnderLowPower":+1"#,
         ]
-        for record in records {
-            let json = Self.keptDisplayJournal(record)
+        struct Outcome: Sendable {
+            let json: String
+            let status: Int32
+            let calls: [String]
+            let appExists: Bool
+            let plistExists: Bool
+            let sudoersExists: Bool
+            let installedBackstopExists: Bool
+            let stateText: String
+            let sessionBefore: Data
+            let sessionAfter: Data
+            let log: String
+        }
+        let jsons = records.map { Self.keptDisplayJournal($0) }
+        for json in jsons {
             XCTAssertThrowsError(try Store.makeDecoder().decode(RuntimeState.self, from: Data(json.utf8)), "the app refuses \(json)")
+        }
+        let outcomes = try runConcurrently(jsons) { json -> Outcome in
             let f = try ScriptFixture()
             defer { f.destroy() }
             try f.installMachinery()
@@ -2923,16 +3271,31 @@ final class RecoveryScriptTests: XCTestCase {
             try f.writeState(json)
 
             let r = try f.run(f.uninstall, ["--purge"])
-
-            XCTAssertNotEqual(r.status, 0, json)
-            XCTAssertFalse(f.calls().contains { $0.hasPrefix("sudo") || $0.contains("pmset") }, "\(json): \(f.calls())")
-            XCTAssertTrue(f.exists(f.app), json)
-            XCTAssertTrue(f.exists(f.plist), json)
-            XCTAssertTrue(f.exists(f.sudoers), json)
-            XCTAssertTrue(f.exists(f.installedBackstop), json)
-            XCTAssertEqual(try String(contentsOf: f.state, encoding: .utf8), json, "evidence kept")
-            XCTAssertEqual(try Data(contentsOf: f.session), sessionBytes, "session kept")
-            XCTAssertTrue(f.log().contains("is unreadable or malformed; nothing undone, evidence kept"), "\(json): \(f.log())")
+            return Outcome(
+                json: json,
+                status: r.status,
+                calls: f.calls(),
+                appExists: f.exists(f.app),
+                plistExists: f.exists(f.plist),
+                sudoersExists: f.exists(f.sudoers),
+                installedBackstopExists: f.exists(f.installedBackstop),
+                stateText: try String(contentsOf: f.state, encoding: .utf8),
+                sessionBefore: sessionBytes,
+                sessionAfter: try Data(contentsOf: f.session),
+                log: f.log()
+            )
+        }
+        for o in outcomes {
+            XCTAssertFalse(o.calls.contains("codesign BAD-REQUIREMENT"), "\(o.json): \(o.calls)")
+            XCTAssertNotEqual(o.status, 0, o.json)
+            XCTAssertFalse(o.calls.contains { $0.hasPrefix("sudo") || $0.contains("pmset") }, "\(o.json): \(o.calls)")
+            XCTAssertTrue(o.appExists, o.json)
+            XCTAssertTrue(o.plistExists, o.json)
+            XCTAssertTrue(o.sudoersExists, o.json)
+            XCTAssertTrue(o.installedBackstopExists, o.json)
+            XCTAssertEqual(o.stateText, o.json, "evidence kept")
+            XCTAssertEqual(o.sessionAfter, o.sessionBefore, "session kept")
+            XCTAssertTrue(o.log.contains("is unreadable or malformed; nothing undone, evidence kept"), "\(o.json): \(o.log)")
         }
     }
 
@@ -3015,8 +3378,28 @@ final class RecoveryScriptTests: XCTestCase {
     /// the mode is still on. The retry in the same boot switches the mode
     /// off without publishing the boot again.
     func testBackstopPublishesThisBootBeforeTheModeGoesOffEvenWhenTheCommandFails() throws {
-        for records in [#""keptDisplayUnderLowPower":0.8,"keptDisplayUnderLowPowerBoot":"boot A","keptDisplayReadLit":0.8"#, #""keptDisplayUnderLowPower":0.8"#] {
-            let json = Self.keptDisplayJournal(records)
+        struct Outcome: Sendable {
+            let json: String
+            let bootUUID: String
+            let fakePmset: String
+            let firstStatus: Int32
+            let firstCalls: [String]
+            let firstStateData: Data
+            let sessionBefore: Data
+            let sessionAfterFirst: Data
+            let firstLog: String
+            let tempFilesAfterFirst: [String]
+            let retryStatus: Int32
+            let retryStderr: String
+            let retryStateData: Data
+            let retryLog: String
+            let sessionExistsAfterRetry: Bool
+        }
+        let jsons = [
+            #""keptDisplayUnderLowPower":0.8,"keptDisplayUnderLowPowerBoot":"boot A","keptDisplayReadLit":0.8"#,
+            #""keptDisplayUnderLowPower":0.8"#,
+        ].map { Self.keptDisplayJournal($0) }
+        let outcomes = try runConcurrently(jsons) { json -> Outcome in
             let f = try ScriptFixture()
             defer { f.destroy() }
             try f.writeSession(endsAt: Date(timeIntervalSinceNow: -60))
@@ -3025,35 +3408,57 @@ final class RecoveryScriptTests: XCTestCase {
             f.setMode("sudo", "fail")
 
             let r = try f.run(f.backstop)
-
-            XCTAssertNotEqual(r.status, 0, json)
-            XCTAssertTrue(f.calls().contains("sudo -n \(f.fakePmset) -b lowpowermode 0"), "\(json): \(f.calls())")
-            let after = try f.stateJSON()
-            XCTAssertEqual(after["lowPowerSetByUs"] as? Bool, true, json)
-            XCTAssertEqual(after["sleepDisabledByUs"] as? Bool, true, json)
-            XCTAssertEqual(after["keptDisplayUnderLowPowerBoot"] as? String, f.bootUUID, json)
-            XCTAssertEqual(after["keptDisplayUnderLowPower"] as? Double, 0.8, json)
-            XCTAssertEqual(after["savedDisplayBrightness"] as? Double, 0.8, json)
-            XCTAssertEqual(after["displayRestoreRefused"] as? Bool, true, json)
-            XCTAssertEqual(try Data(contentsOf: f.session), sessionBytes, "session kept: \(json)")
-            let decoded = try Store.makeDecoder().decode(RuntimeState.self, from: Data(contentsOf: f.state))
-            XCTAssertFalse(decoded.lowPowerClaimFromEarlierBoot(boot: f.bootUUID), "the claim is this boot's: \(json)")
-            XCTAssertTrue(decoded.keptDisplayReadUnderLowPower(inBoot: f.bootUUID), json)
-            let log = f.log()
-            let stamped = try XCTUnwrap(log.range(of: "kept display entry's record given this boot (\(f.bootUUID)) before Low Power Mode is switched off"), log)
-            let failed = try XCTUnwrap(log.range(of: "pmset -b lowpowermode 0 failed; keeping journal entry for retry"), log)
-            XCTAssertLessThan(stamped.lowerBound, failed.lowerBound, "published before the command")
-            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: f.home.path).filter { $0.hasPrefix(".state.json.backstop") }, [])
+            let firstCalls = f.calls()
+            let firstStateData = try Data(contentsOf: f.state)
+            let sessionAfterFirst = try Data(contentsOf: f.session)
+            let firstLog = f.log()
+            let tempFiles = try FileManager.default.contentsOfDirectory(atPath: f.home.path).filter { $0.hasPrefix(".state.json.backstop") }
 
             f.setMode("sudo", "ok")
             let again = try f.run(f.backstop)
+            return Outcome(
+                json: json,
+                bootUUID: f.bootUUID,
+                fakePmset: f.fakePmset,
+                firstStatus: r.status,
+                firstCalls: firstCalls,
+                firstStateData: firstStateData,
+                sessionBefore: sessionBytes,
+                sessionAfterFirst: sessionAfterFirst,
+                firstLog: firstLog,
+                tempFilesAfterFirst: tempFiles,
+                retryStatus: again.status,
+                retryStderr: again.stderr,
+                retryStateData: try Data(contentsOf: f.state),
+                retryLog: f.log(),
+                sessionExistsAfterRetry: f.exists(f.session)
+            )
+        }
+        for o in outcomes {
+            XCTAssertNotEqual(o.firstStatus, 0, o.json)
+            XCTAssertTrue(o.firstCalls.contains("sudo -n \(o.fakePmset) -b lowpowermode 0"), "\(o.json): \(o.firstCalls)")
+            let after = try XCTUnwrap(JSONSerialization.jsonObject(with: o.firstStateData) as? [String: Any])
+            XCTAssertEqual(after["lowPowerSetByUs"] as? Bool, true, o.json)
+            XCTAssertEqual(after["sleepDisabledByUs"] as? Bool, true, o.json)
+            XCTAssertEqual(after["keptDisplayUnderLowPowerBoot"] as? String, o.bootUUID, o.json)
+            XCTAssertEqual(after["keptDisplayUnderLowPower"] as? Double, 0.8, o.json)
+            XCTAssertEqual(after["savedDisplayBrightness"] as? Double, 0.8, o.json)
+            XCTAssertEqual(after["displayRestoreRefused"] as? Bool, true, o.json)
+            XCTAssertEqual(o.sessionAfterFirst, o.sessionBefore, "session kept: \(o.json)")
+            let decoded = try Store.makeDecoder().decode(RuntimeState.self, from: o.firstStateData)
+            XCTAssertFalse(decoded.lowPowerClaimFromEarlierBoot(boot: o.bootUUID), "the claim is this boot's: \(o.json)")
+            XCTAssertTrue(decoded.keptDisplayReadUnderLowPower(inBoot: o.bootUUID), o.json)
+            let stamped = try XCTUnwrap(o.firstLog.range(of: "kept display entry's record given this boot (\(o.bootUUID)) before Low Power Mode is switched off"), o.firstLog)
+            let failed = try XCTUnwrap(o.firstLog.range(of: "pmset -b lowpowermode 0 failed; keeping journal entry for retry"), o.firstLog)
+            XCTAssertLessThan(stamped.lowerBound, failed.lowerBound, "published before the command")
+            XCTAssertEqual(o.tempFilesAfterFirst, [])
 
-            XCTAssertEqual(again.status, 0, json + again.stderr + f.log())
-            let retried = try f.stateJSON()
-            XCTAssertEqual(retried["lowPowerSetByUs"] as? Bool, false, json)
-            XCTAssertEqual(retried["keptDisplayUnderLowPowerBoot"] as? String, f.bootUUID, json)
-            XCTAssertEqual(f.log().components(separatedBy: "given this boot").count - 1, 1, "not published again in the same boot: \(f.log())")
-            XCTAssertFalse(f.exists(f.session), json)
+            XCTAssertEqual(o.retryStatus, 0, o.json + o.retryStderr + o.retryLog)
+            let retried = try XCTUnwrap(JSONSerialization.jsonObject(with: o.retryStateData) as? [String: Any])
+            XCTAssertEqual(retried["lowPowerSetByUs"] as? Bool, false, o.json)
+            XCTAssertEqual(retried["keptDisplayUnderLowPowerBoot"] as? String, o.bootUUID, o.json)
+            XCTAssertEqual(o.retryLog.components(separatedBy: "given this boot").count - 1, 1, "not published again in the same boot: \(o.retryLog)")
+            XCTAssertFalse(o.sessionExistsAfterRetry, o.json)
         }
     }
 
@@ -3198,8 +3603,21 @@ final class RecoveryScriptTests: XCTestCase {
     /// published, the uninstall stops with everything in place, and the
     /// record keeps this boot.
     func testUninstallStopsAfterAFailedFinalPublishWithTheRecordGivenThisBoot() throws {
-        for purge in [false, true] {
-            let json = Self.keptDisplayJournal(#""keptDisplayUnderLowPower":0.8,"keptDisplayUnderLowPowerBoot":"boot A""#)
+        struct Outcome: Sendable {
+            let purge: Bool
+            let status: Int32
+            let calls: [String]
+            let fakePmset: String
+            let bootUUID: String
+            let appExists: Bool
+            let plistExists: Bool
+            let sudoersExists: Bool
+            let sessionExists: Bool
+            let lowPowerSetByUs: Bool?
+            let keptBoot: String?
+        }
+        let json = Self.keptDisplayJournal(#""keptDisplayUnderLowPower":0.8,"keptDisplayUnderLowPowerBoot":"boot A""#)
+        let outcomes = try runConcurrently([false, true]) { purge -> Outcome in
             let f = try ScriptFixture()
             defer { f.destroy() }
             try f.installMachinery()
@@ -3208,16 +3626,31 @@ final class RecoveryScriptTests: XCTestCase {
             try f.failMoves([("*/.state.json.backstop.*", "*")])
 
             let r = try f.run(f.uninstall, purge ? ["--purge"] : [])
-
-            XCTAssertNotEqual(r.status, 0, "purge \(purge)")
-            XCTAssertTrue(f.calls().contains("sudo -n \(f.fakePmset) -b lowpowermode 0"), "\(f.calls())")
-            XCTAssertTrue(f.exists(f.app))
-            XCTAssertTrue(f.exists(f.plist))
-            XCTAssertTrue(f.exists(f.sudoers))
-            XCTAssertTrue(f.exists(f.session))
             let after = try f.stateJSON()
-            XCTAssertEqual(after["lowPowerSetByUs"] as? Bool, true)
-            XCTAssertEqual(after["keptDisplayUnderLowPowerBoot"] as? String, f.bootUUID)
+            return Outcome(
+                purge: purge,
+                status: r.status,
+                calls: f.calls(),
+                fakePmset: f.fakePmset,
+                bootUUID: f.bootUUID,
+                appExists: f.exists(f.app),
+                plistExists: f.exists(f.plist),
+                sudoersExists: f.exists(f.sudoers),
+                sessionExists: f.exists(f.session),
+                lowPowerSetByUs: after["lowPowerSetByUs"] as? Bool,
+                keptBoot: after["keptDisplayUnderLowPowerBoot"] as? String
+            )
+        }
+        for o in outcomes {
+            XCTAssertFalse(o.calls.contains("codesign BAD-REQUIREMENT"), "purge \(o.purge): \(o.calls)")
+            XCTAssertNotEqual(o.status, 0, "purge \(o.purge)")
+            XCTAssertTrue(o.calls.contains("sudo -n \(o.fakePmset) -b lowpowermode 0"), "\(o.calls)")
+            XCTAssertTrue(o.appExists)
+            XCTAssertTrue(o.plistExists)
+            XCTAssertTrue(o.sudoersExists)
+            XCTAssertTrue(o.sessionExists)
+            XCTAssertEqual(o.lowPowerSetByUs, true)
+            XCTAssertEqual(o.keptBoot, o.bootUUID)
         }
     }
 
@@ -3280,10 +3713,14 @@ final class RecoveryScriptTests: XCTestCase {
     // MARK: - Microsecond identity through the app binary
 
     private func writeMicrosecondEntry(pid: Int, started: Int, micros: Int, boot: String? = nil, extra: String = "") throws {
-        try fx.writeSession(endsAt: Date(timeIntervalSinceNow: -60))
-        try fx.writeState("""
+        try Self.writeMicrosecondEntry(in: fx, pid: pid, started: started, micros: micros, boot: boot, extra: extra)
+    }
+
+    private static func writeMicrosecondEntry(in f: ScriptFixture, pid: Int, started: Int, micros: Int, boot: String? = nil, extra: String = "") throws {
+        try f.writeSession(endsAt: Date(timeIntervalSinceNow: -60))
+        try f.writeState("""
         {"sleepDisabledByUs":false,"lowPowerSetByUs":false,"dockerFrozen":true,
-         "frozenProcesses":[{"pid":\(pid),"startedAt":\(started),"startedAtMicros":\(micros),"bootSession":"\(boot ?? fx.bootUUID)"\(extra)}]}
+         "frozenProcesses":[{"pid":\(pid),"startedAt":\(started),"startedAtMicros":\(micros),"bootSession":"\(boot ?? f.bootUUID)"\(extra)}]}
         """)
     }
 
@@ -3351,22 +3788,52 @@ final class RecoveryScriptTests: XCTestCase {
     /// failed, unobserved and unverifiable keep the entry verbatim for the
     /// next run, with the journal dirty and the session file in place.
     func testAppBinaryFailedUnobservedAndUnverifiableKeepTheEntry() throws {
-        for (word, expectation) in [("failed", "SIGCONT failed"), ("unobserved", "could not be verified"), ("unverifiable", "could not be verified")] {
-            fx.destroy()
-            fx = try ScriptFixture()
-            try writeMicrosecondEntry(pid: 5103, started: 1_789_388_423, micros: 9, extra: #","note":"custom""#)
-            try fx.insomniaTable([(5103, word)])
+        struct Case: Sendable { let word: String; let expectation: String }
+        struct Outcome: Sendable {
+            let word: String
+            let expectation: String
+            let status: Int32
+            let entryPid: Int?
+            let entryMicros: Int?
+            let entryNote: String?
+            let dockerFrozen: Bool?
+            let sessionExists: Bool
+            let log: String
+        }
+        let cases = [
+            Case(word: "failed", expectation: "SIGCONT failed"),
+            Case(word: "unobserved", expectation: "could not be verified"),
+            Case(word: "unverifiable", expectation: "could not be verified"),
+        ]
+        let outcomes = try runConcurrently(cases) { c -> Outcome in
+            let f = try ScriptFixture()
+            defer { f.destroy() }
+            try Self.writeMicrosecondEntry(in: f, pid: 5103, started: 1_789_388_423, micros: 9, extra: #","note":"custom""#)
+            try f.insomniaTable([(5103, c.word)])
 
-            let r = try fx.run(fx.backstop)
-
-            XCTAssertNotEqual(r.status, 0, word)
-            let entry = try XCTUnwrap(try onlyFrozenEntry(), word)
-            XCTAssertEqual(entry["pid"] as? Int, 5103, word)
-            XCTAssertEqual(entry["startedAtMicros"] as? Int, 9, "\(word): identity must survive for the next attempt")
-            XCTAssertEqual(entry["note"] as? String, "custom", word)
-            XCTAssertEqual(try fx.stateJSON()["dockerFrozen"] as? Bool, true, word)
-            XCTAssertTrue(fx.exists(fx.session), word)
-            XCTAssertTrue(fx.log().contains(expectation), "\(word): \(fx.log())")
+            let r = try f.run(f.backstop)
+            let state = try f.stateJSON()
+            let entry = (state["frozenProcesses"] as? [[String: Any]])?.first
+            return Outcome(
+                word: c.word,
+                expectation: c.expectation,
+                status: r.status,
+                entryPid: entry?["pid"] as? Int,
+                entryMicros: entry?["startedAtMicros"] as? Int,
+                entryNote: entry?["note"] as? String,
+                dockerFrozen: state["dockerFrozen"] as? Bool,
+                sessionExists: f.exists(f.session),
+                log: f.log()
+            )
+        }
+        for o in outcomes {
+            XCTAssertNotEqual(o.status, 0, o.word)
+            XCTAssertEqual(o.entryPid, 5103, o.word)
+            XCTAssertEqual(o.entryMicros, 9, "\(o.word): identity must survive for the next attempt")
+            XCTAssertEqual(o.entryNote, "custom", o.word)
+            XCTAssertEqual(o.dockerFrozen, true, o.word)
+            XCTAssertTrue(o.sessionExists, o.word)
+            XCTAssertTrue(o.log.contains(o.expectation), "\(o.word): \(o.log)")
         }
     }
 
@@ -3393,43 +3860,69 @@ final class RecoveryScriptTests: XCTestCase {
     /// after the word, or a missing or extra line is not acted on: the entry
     /// is kept, nothing is signaled, and the log carries the answer.
     func testUnexpectedAppBinaryAnswerKeepsTheEntry() throws {
-        let cases: [(output: String, status: Int)] = [
-            ("5105 bogus\n", 0),
-            ("5105 resumed\n", 1),
-            ("5105 gone\n", 1),
-            ("5105 failed\n", 0),
-            ("", 0),
-            ("", 70),
-            ("usage\n", 64),
-            ("resumed\n", 0),
-            ("5106 resumed\n", 0),
-            ("5105 resumed extra\n", 0),
-            ("5105 resumed\nextra\n", 0),
-            ("5105 resumed\n5105 resumed\n", 0),
-            ("5105 resumed\n\n", 0),
-            (" 5105 resumed\n", 0),
-            ("5105  resumed\n", 0),
-            ("5105 resumed\r\n", 0),
-            ("05105 resumed\n", 0),
+        struct Case: Sendable { let output: String; let status: Int }
+        struct Outcome: Sendable {
+            let label: String
+            let expectedStatus: Int
+            let status: Int32
+            let nonInsomniaCalls: [String]
+            let entryPid: Int?
+            let dockerFrozen: Bool?
+            let sessionExists: Bool
+            let fakeInsomniaPath: String
+            let log: String
+        }
+        let cases: [Case] = [
+            Case(output: "5105 bogus\n", status: 0),
+            Case(output: "5105 resumed\n", status: 1),
+            Case(output: "5105 gone\n", status: 1),
+            Case(output: "5105 failed\n", status: 0),
+            Case(output: "", status: 0),
+            Case(output: "", status: 70),
+            Case(output: "usage\n", status: 64),
+            Case(output: "resumed\n", status: 0),
+            Case(output: "5106 resumed\n", status: 0),
+            Case(output: "5105 resumed extra\n", status: 0),
+            Case(output: "5105 resumed\nextra\n", status: 0),
+            Case(output: "5105 resumed\n5105 resumed\n", status: 0),
+            Case(output: "5105 resumed\n\n", status: 0),
+            Case(output: " 5105 resumed\n", status: 0),
+            Case(output: "5105  resumed\n", status: 0),
+            Case(output: "5105 resumed\r\n", status: 0),
+            Case(output: "05105 resumed\n", status: 0),
         ]
-        for (output, status) in cases {
-            let label = "\(output.debugDescription) exit \(status)"
-            fx.destroy()
-            fx = try ScriptFixture()
-            try writeMicrosecondEntry(pid: 5105, started: 1_789_388_423, micros: 2)
-            try fx.insomniaRaw(output, status: status)
+        let outcomes = try runConcurrently(cases) { c -> Outcome in
+            let f = try ScriptFixture()
+            defer { f.destroy() }
+            try Self.writeMicrosecondEntry(in: f, pid: 5105, started: 1_789_388_423, micros: 2)
+            try f.insomniaRaw(c.output, status: c.status)
 
-            let r = try fx.run(fx.backstop)
-
-            XCTAssertNotEqual(r.status, 0, label)
-            XCTAssertEqual(fx.calls().filter { !$0.hasPrefix("Insomnia --resume-frozen") }, [], label)
-            XCTAssertEqual(try onlyFrozenEntry()?["pid"] as? Int, 5105, label)
-            XCTAssertEqual(try fx.stateJSON()["dockerFrozen"] as? Bool, true, label)
-            XCTAssertTrue(fx.exists(fx.session), label)
-            XCTAssertTrue(fx.log().contains("unexpected answer from \(fx.fakeInsomnia.path) for pid(s) 5105 (exit \(status), output '"), "\(label): \(fx.log())")
+            let r = try f.run(f.backstop)
+            let state = try f.stateJSON()
+            let entry = (state["frozenProcesses"] as? [[String: Any]])?.first
+            return Outcome(
+                label: "\(c.output.debugDescription) exit \(c.status)",
+                expectedStatus: c.status,
+                status: r.status,
+                nonInsomniaCalls: f.calls().filter { !$0.hasPrefix("Insomnia --resume-frozen") },
+                entryPid: entry?["pid"] as? Int,
+                dockerFrozen: state["dockerFrozen"] as? Bool,
+                sessionExists: f.exists(f.session),
+                fakeInsomniaPath: f.fakeInsomnia.path,
+                log: f.log()
+            )
+        }
+        for o in outcomes {
+            XCTAssertNotEqual(o.status, 0, o.label)
+            XCTAssertEqual(o.nonInsomniaCalls, [], o.label)
+            XCTAssertEqual(o.entryPid, 5105, o.label)
+            XCTAssertEqual(o.dockerFrozen, true, o.label)
+            XCTAssertTrue(o.sessionExists, o.label)
+            XCTAssertTrue(o.log.contains("unexpected answer from \(o.fakeInsomniaPath) for pid(s) 5105 (exit \(o.expectedStatus), output '"), "\(o.label): \(o.log)")
         }
         // Control characters are logged as spaces, on one line.
-        XCTAssertTrue(fx.log().contains("output '05105 resumed '"), fx.log())
+        let lastLog = try XCTUnwrap(outcomes.last?.log)
+        XCTAssertTrue(lastLog.contains("output '05105 resumed '"), lastLog)
     }
 
     /// Another boot session is settled by the shell: cleared without a
@@ -5152,32 +5645,74 @@ final class RecoveryScriptTests: XCTestCase {
     /// there, before it writes or loads anything of its own, and says how to
     /// load the previous job.
     func testInstallStopsWhenTheRepairCannotLoadThePreviousPlistAgain() throws {
-        for (mode, printed) in [("loaded-bootstrap-fails-once", "no"), ("loaded-print-fails-once-after-bootstrap", "unknown:1")] {
-            fx.destroy()
-            fx = try ScriptFixture()
-            try writeInterruptedSwap()
-            try fx.writeState(#"{"sleepDisabledByUs":true,"lowPowerSetByUs":false,"frozenProcesses":[],"dockerFrozen":false}"#)
-            fx.setMode("launchctl", mode)
-            let plistBefore = try Data(contentsOf: fx.plist)
+        struct Case: Sendable { let mode: String; let printed: String }
+        struct Outcome: Sendable {
+            let mode: String
+            let printed: String
+            let status: Int32
+            let stdout: String
+            let stderr: String
+            let calls: [String]
+            let fakePmset: String
+            let uid: String
+            let plistPath: String
+            let appPath: String
+            let installedBinaryFirstLine: String
+            let appsContents: [String]
+            let plistBefore: Data
+            let plistAfter: Data
+            let launchAgentsContents: [String]
+            let lockFree: Bool
+        }
+        let cases = [
+            Case(mode: "loaded-bootstrap-fails-once", printed: "no"),
+            Case(mode: "loaded-print-fails-once-after-bootstrap", printed: "unknown:1"),
+        ]
+        let outcomes = try runConcurrently(cases) { c -> Outcome in
+            let f = try ScriptFixture()
+            defer { f.destroy() }
+            try Self.writeInterruptedSwap(in: f)
+            try f.writeState(#"{"sleepDisabledByUs":true,"lowPowerSetByUs":false,"frozenProcesses":[],"dockerFrozen":false}"#)
+            f.setMode("launchctl", c.mode)
+            let plistBefore = try Data(contentsOf: f.plist)
 
-            let r = try fx.run(fx.installRedirected, extraEnvironment: ["USER": "tester"])
-
-            XCTAssertEqual(r.status, 1, "\(mode): \(r.stderr + r.stdout)")
-            let calls = fx.calls()
-            let recovery = try XCTUnwrap(calls.firstIndex(of: "sudo -n \(fx.fakePmset) -a disablesleep 0"), "\(mode): \(calls)")
-            let unload = try XCTUnwrap(calls.firstIndex(of: "launchctl bootout gui/\(fx.uid)/com.insomnia.backstop"), "\(mode): \(calls)")
-            XCTAssertLessThan(recovery, unload, "\(mode): \(calls)")
-            XCTAssertEqual(calls.filter { $0.hasPrefix("launchctl bootstrap") }, ["launchctl bootstrap gui/\(fx.uid) \(fx.plist.path)"], "only the reload, no candidate: \(mode): \(calls)")
-            XCTAssertEqual(calls.filter { $0.hasPrefix("launchctl bootout") }.count, 1, "\(mode): \(calls)")
-            XCTAssertEqual(try fx.installedBinaryFirstLine(), "previous", "\(mode)")
-            XCTAssertEqual(try fx.contents(of: fx.appsDir), ["Insomnia.app"], "\(mode)")
-            XCTAssertEqual(try Data(contentsOf: fx.plist), plistBefore, "\(mode)")
-            XCTAssertEqual(try fx.contents(of: fx.plist.deletingLastPathComponent()), ["com.insomnia.backstop.plist"], "no candidate written: \(mode)")
-            XCTAssertFalse(r.stdout.contains("loaded \(fx.plist.path) again"), "\(mode): \(r.stdout)")
-            XCTAssertTrue(r.stderr.contains("No job with label com.insomnia.backstop is confirmed loaded (launchctl print: \(printed))"), "\(mode): \(r.stderr)")
-            XCTAssertEqual(try pastedWords(of: printedCommand(in: r.stderr, containing: "launchctl bootstrap")), ["launchctl", "bootstrap", "gui/\(fx.uid)", fx.plist.path], "\(mode)")
-            XCTAssertTrue(r.stderr.contains("matches\nthe app at \(fx.app.path)"), "\(mode): \(r.stderr)")
-            XCTAssertTrue(try fx.lockIsFree(), "\(mode)")
+            let r = try f.run(f.installRedirected, extraEnvironment: ["USER": "tester"])
+            return Outcome(
+                mode: c.mode,
+                printed: c.printed,
+                status: r.status,
+                stdout: r.stdout,
+                stderr: r.stderr,
+                calls: f.calls(),
+                fakePmset: f.fakePmset,
+                uid: f.uid,
+                plistPath: f.plist.path,
+                appPath: f.app.path,
+                installedBinaryFirstLine: try f.installedBinaryFirstLine(),
+                appsContents: try f.contents(of: f.appsDir),
+                plistBefore: plistBefore,
+                plistAfter: try Data(contentsOf: f.plist),
+                launchAgentsContents: try f.contents(of: f.plist.deletingLastPathComponent()),
+                lockFree: try f.lockIsFree()
+            )
+        }
+        for o in outcomes {
+            XCTAssertFalse(o.calls.contains("codesign BAD-REQUIREMENT"), "\(o.mode): \(o.calls)")
+            XCTAssertEqual(o.status, 1, "\(o.mode): \(o.stderr + o.stdout)")
+            let recovery = try XCTUnwrap(o.calls.firstIndex(of: "sudo -n \(o.fakePmset) -a disablesleep 0"), "\(o.mode): \(o.calls)")
+            let unload = try XCTUnwrap(o.calls.firstIndex(of: "launchctl bootout gui/\(o.uid)/com.insomnia.backstop"), "\(o.mode): \(o.calls)")
+            XCTAssertLessThan(recovery, unload, "\(o.mode): \(o.calls)")
+            XCTAssertEqual(o.calls.filter { $0.hasPrefix("launchctl bootstrap") }, ["launchctl bootstrap gui/\(o.uid) \(o.plistPath)"], "only the reload, no candidate: \(o.mode): \(o.calls)")
+            XCTAssertEqual(o.calls.filter { $0.hasPrefix("launchctl bootout") }.count, 1, "\(o.mode): \(o.calls)")
+            XCTAssertEqual(o.installedBinaryFirstLine, "previous", "\(o.mode)")
+            XCTAssertEqual(o.appsContents, ["Insomnia.app"], "\(o.mode)")
+            XCTAssertEqual(o.plistAfter, o.plistBefore, "\(o.mode)")
+            XCTAssertEqual(o.launchAgentsContents, ["com.insomnia.backstop.plist"], "no candidate written: \(o.mode)")
+            XCTAssertFalse(o.stdout.contains("loaded \(o.plistPath) again"), "\(o.mode): \(o.stdout)")
+            XCTAssertTrue(o.stderr.contains("No job with label com.insomnia.backstop is confirmed loaded (launchctl print: \(o.printed))"), "\(o.mode): \(o.stderr)")
+            XCTAssertEqual(try pastedWords(of: printedCommand(in: o.stderr, containing: "launchctl bootstrap")), ["launchctl", "bootstrap", "gui/\(o.uid)", o.plistPath], "\(o.mode)")
+            XCTAssertTrue(o.stderr.contains("matches\nthe app at \(o.appPath)"), "\(o.mode): \(o.stderr)")
+            XCTAssertTrue(o.lockFree, "\(o.mode)")
         }
     }
 
@@ -5186,12 +5721,17 @@ final class RecoveryScriptTests: XCTestCase {
     /// aside, and the plist on disk pinning only the previous one.
     @discardableResult
     private func writeInterruptedSwap() throws -> URL {
-        try fx.prepareInstall()
-        let previous = fx.appsDir.appendingPathComponent(".Insomnia.app.previous", isDirectory: true)
-        try fx.writeBundle(at: previous, marker: "previous")
-        try fx.writeBundle(at: fx.app, marker: "interrupted")
-        try fx.writeAgentPlist()
-        try fx.rejectSignature(of: fx.app)
+        try Self.writeInterruptedSwap(in: fx)
+    }
+
+    @discardableResult
+    private static func writeInterruptedSwap(in f: ScriptFixture) throws -> URL {
+        try f.prepareInstall()
+        let previous = f.appsDir.appendingPathComponent(".Insomnia.app.previous", isDirectory: true)
+        try f.writeBundle(at: previous, marker: "previous")
+        try f.writeBundle(at: f.app, marker: "interrupted")
+        try f.writeAgentPlist()
+        try f.rejectSignature(of: f.app)
         return previous
     }
 
@@ -5548,11 +6088,15 @@ final class RecoveryScriptTests: XCTestCase {
     /// The previous pair of an earlier install: its app at $APP, the
     /// trusted plist, a clean journal, and its job loaded.
     private func writePreviousPair() throws {
-        try fx.prepareInstall()
-        try fx.writePreviousApp()
-        try "trusted".write(to: fx.plist, atomically: true, encoding: .utf8)
-        try fx.writeState(#"{"sleepDisabledByUs":false,"lowPowerSetByUs":false,"frozenProcesses":[],"dockerFrozen":false}"#)
-        fx.setMode("launchctl", "loaded")
+        try Self.writePreviousPair(in: fx)
+    }
+
+    private static func writePreviousPair(in f: ScriptFixture) throws {
+        try f.prepareInstall()
+        try f.writePreviousApp()
+        try "trusted".write(to: f.plist, atomically: true, encoding: .utf8)
+        try f.writeState(#"{"sleepDisabledByUs":false,"lowPowerSetByUs":false,"frozenProcesses":[],"dockerFrozen":false}"#)
+        f.setMode("launchctl", "loaded")
     }
 
     private var stagedBuildPattern: String { fx.appsDir.path + "/.Insomnia.app.staging.*/Insomnia.app" }
@@ -6346,7 +6890,8 @@ final class RecoveryScriptTests: XCTestCase {
 
     /// Kong's Insomnia API client runs an executable named Insomnia too, so
     /// `pgrep -x Insomnia` finds it. This is its pid.
-    private let clientPid = 7002
+    private static let apiClientPid = 7002
+    private var clientPid: Int { Self.apiClientPid }
 
     /// The check each script makes of a pid pgrep printed. Kong's client,
     /// and only it, passes (codesign exits 0).
@@ -6362,11 +6907,16 @@ final class RecoveryScriptTests: XCTestCase {
         text.components(separatedBy: line).count - 1
     }
 
+    private struct NonClientProcessCase: Sendable {
+        let label: String
+        let setUp: @Sendable (ScriptFixture) throws -> Void
+    }
+
     /// A process named Insomnia that codesign does not pass as Kong's
     /// client, each set up in a fresh fixture. Every one counts as this app.
-    private var processesThatCountAsThisApp: [(String, () throws -> Void)] {
-        let process = { (status: Int32?) -> () throws -> Void in
-            { try self.fx.insomniaProcesses([(self.clientPid, status)]) }
+    private static let processesThatCountAsThisApp: [NonClientProcessCase] = {
+        let process: (Int32?) -> @Sendable (ScriptFixture) throws -> Void = { status in
+            { try $0.insomniaProcesses([(apiClientPid, status)]) }
         }
         return [
             // codesign checks the code a process runs, not its argv[0]: this
@@ -6374,17 +6924,17 @@ final class RecoveryScriptTests: XCTestCase {
             // started with argv[0] set to Kong's path, and neither does code
             // with another identifier or team or a certificate Apple did not
             // issue.
-            ("this app, also under Kong's path: requirement not met (exit 3)", process(3)),
-            ("a signature that does not verify (exit 1)", process(1)),
-            ("another codesign error (exit 2)", process(2)),
-            ("a codesign that fails", {
-                try self.fx.insomniaProcesses([(self.clientPid, 0)])
-                self.fx.setMode("codesign-pid", "fail")
+            NonClientProcessCase(label: "this app, also under Kong's path: requirement not met (exit 3)", setUp: process(3)),
+            NonClientProcessCase(label: "a signature that does not verify (exit 1)", setUp: process(1)),
+            NonClientProcessCase(label: "another codesign error (exit 2)", setUp: process(2)),
+            NonClientProcessCase(label: "a codesign that fails", setUp: { f in
+                try f.insomniaProcesses([(apiClientPid, 0)])
+                f.setMode("codesign-pid", "fail")
             }),
-            ("a pid codesign does not find", process(nil)),
-            ("pgrep printing no pid", { try self.fx.insomniaProcesses([]) }),
+            NonClientProcessCase(label: "a pid codesign does not find", setUp: process(nil)),
+            NonClientProcessCase(label: "pgrep printing no pid", setUp: { try $0.insomniaProcesses([]) }),
         ]
-    }
+    }()
 
     /// With only the API client running there is nothing to quit: uninstall
     /// sends no quit, names the pid it ignores once, and removes everything.
@@ -6438,26 +6988,44 @@ final class RecoveryScriptTests: XCTestCase {
     /// A process codesign does not pass as the client counts as this app:
     /// uninstall asks it to quit and stops.
     func testUninstallCountsAProcessItCannotTellApartAsThisApp() throws {
-        for (label, setUp) in processesThatCountAsThisApp {
-            fx.destroy()
-            fx = try ScriptFixture()
-            try fx.installMachinery()
-            try fx.writeState(#"{"sleepDisabledByUs":true,"lowPowerSetByUs":false,"frozenProcesses":[],"dockerFrozen":false}"#)
-            try setUp()
-            fx.setMode("pgrep", "0\n")
+        struct Outcome: Sendable {
+            let label: String
+            let status: Int32
+            let stdout: String
+            let stderr: String
+            let calls: [String]
+            let plistExists: Bool
+            let sudoersExists: Bool
+        }
+        let outcomes = try runConcurrently(Self.processesThatCountAsThisApp) { c -> Outcome in
+            let f = try ScriptFixture()
+            defer { f.destroy() }
+            try f.installMachinery()
+            try f.writeState(#"{"sleepDisabledByUs":true,"lowPowerSetByUs":false,"frozenProcesses":[],"dockerFrozen":false}"#)
+            try c.setUp(f)
+            f.setMode("pgrep", "0\n")
 
-            let r = try fx.run(fx.uninstall)
-
-            XCTAssertEqual(r.status, 1, "\(label): " + r.stderr + r.stdout)
-            let calls = fx.calls()
-            XCTAssertTrue(calls.contains { $0.hasPrefix("osascript") }, "\(label): \(calls)")
-            XCTAssertFalse(calls.contains { $0.hasPrefix("sudo") || $0.hasPrefix("launchctl") }, "\(label): \(calls)")
-            XCTAssertFalse(calls.contains("codesign BAD-REQUIREMENT"), "\(label): \(calls)")
-            XCTAssertTrue(r.stderr.contains("Insomnia is still running"), "\(label): \(r.stderr)")
-            XCTAssertTrue(r.stderr.contains("Nothing was removed."), "\(label): \(r.stderr)")
-            XCTAssertFalse(r.stdout.contains("Ignoring pid"), "\(label): \(r.stdout)")
-            XCTAssertTrue(fx.exists(fx.plist), label)
-            XCTAssertTrue(fx.exists(fx.sudoers), label)
+            let r = try f.run(f.uninstall)
+            return Outcome(
+                label: c.label,
+                status: r.status,
+                stdout: r.stdout,
+                stderr: r.stderr,
+                calls: f.calls(),
+                plistExists: f.exists(f.plist),
+                sudoersExists: f.exists(f.sudoers)
+            )
+        }
+        for o in outcomes {
+            XCTAssertEqual(o.status, 1, "\(o.label): " + o.stderr + o.stdout)
+            XCTAssertTrue(o.calls.contains { $0.hasPrefix("osascript") }, "\(o.label): \(o.calls)")
+            XCTAssertFalse(o.calls.contains { $0.hasPrefix("sudo") || $0.hasPrefix("launchctl") }, "\(o.label): \(o.calls)")
+            XCTAssertFalse(o.calls.contains("codesign BAD-REQUIREMENT"), "\(o.label): \(o.calls)")
+            XCTAssertTrue(o.stderr.contains("Insomnia is still running"), "\(o.label): \(o.stderr)")
+            XCTAssertTrue(o.stderr.contains("Nothing was removed."), "\(o.label): \(o.stderr)")
+            XCTAssertFalse(o.stdout.contains("Ignoring pid"), "\(o.label): \(o.stdout)")
+            XCTAssertTrue(o.plistExists, o.label)
+            XCTAssertTrue(o.sudoersExists, o.label)
         }
     }
 
@@ -6557,24 +7125,42 @@ final class RecoveryScriptTests: XCTestCase {
     /// A process codesign does not pass as the client counts as this app:
     /// install asks it to quit and stops.
     func testInstallCountsAProcessItCannotTellApartAsThisApp() throws {
-        for (label, setUp) in processesThatCountAsThisApp {
-            fx.destroy()
-            fx = try ScriptFixture()
-            try writePreviousPair()
-            try setUp()
-            fx.setMode("pgrep", "0\n")
+        struct Outcome: Sendable {
+            let label: String
+            let status: Int32
+            let stdout: String
+            let stderr: String
+            let calls: [String]
+            let installedBinaryFirstLine: String
+            let plistText: String
+        }
+        let outcomes = try runConcurrently(Self.processesThatCountAsThisApp) { c -> Outcome in
+            let f = try ScriptFixture()
+            defer { f.destroy() }
+            try Self.writePreviousPair(in: f)
+            try c.setUp(f)
+            f.setMode("pgrep", "0\n")
 
-            let r = try fx.run(fx.installRedirected, extraEnvironment: ["USER": "tester"])
-
-            XCTAssertEqual(r.status, 1, "\(label): " + r.stderr + r.stdout)
-            let calls = fx.calls()
-            XCTAssertTrue(calls.contains { $0.hasPrefix("osascript") }, "\(label): \(calls)")
-            XCTAssertFalse(calls.contains { $0.hasPrefix("launchctl") }, "\(label): \(calls)")
-            XCTAssertFalse(calls.contains("codesign BAD-REQUIREMENT"), "\(label): \(calls)")
-            XCTAssertTrue(r.stderr.contains("Insomnia is still running after 1s"), "\(label): \(r.stderr)")
-            XCTAssertFalse(r.stdout.contains("Ignoring pid"), "\(label): \(r.stdout)")
-            XCTAssertEqual(try fx.installedBinaryFirstLine(), "previous", label)
-            XCTAssertEqual(try String(contentsOf: fx.plist, encoding: .utf8), "trusted", label)
+            let r = try f.run(f.installRedirected, extraEnvironment: ["USER": "tester"])
+            return Outcome(
+                label: c.label,
+                status: r.status,
+                stdout: r.stdout,
+                stderr: r.stderr,
+                calls: f.calls(),
+                installedBinaryFirstLine: try f.installedBinaryFirstLine(),
+                plistText: try String(contentsOf: f.plist, encoding: .utf8)
+            )
+        }
+        for o in outcomes {
+            XCTAssertEqual(o.status, 1, "\(o.label): " + o.stderr + o.stdout)
+            XCTAssertTrue(o.calls.contains { $0.hasPrefix("osascript") }, "\(o.label): \(o.calls)")
+            XCTAssertFalse(o.calls.contains { $0.hasPrefix("launchctl") }, "\(o.label): \(o.calls)")
+            XCTAssertFalse(o.calls.contains("codesign BAD-REQUIREMENT"), "\(o.label): \(o.calls)")
+            XCTAssertTrue(o.stderr.contains("Insomnia is still running after 1s"), "\(o.label): \(o.stderr)")
+            XCTAssertFalse(o.stdout.contains("Ignoring pid"), "\(o.label): \(o.stdout)")
+            XCTAssertEqual(o.installedBinaryFirstLine, "previous", o.label)
+            XCTAssertEqual(o.plistText, "trusted", o.label)
         }
     }
 
@@ -6631,9 +7217,92 @@ private struct FixtureError: Error, CustomStringConvertible {
     init(_ d: String) { description = d }
 }
 
+private final class ConcurrentWorkState<Output: Sendable>: @unchecked Sendable {
+    let lock = NSLock()
+    var nextIndex = 0
+    var results: [Result<Output, Error>?]
+    init(count: Int) { results = Array(repeating: nil, count: count) }
+}
+
+/// Runs `work` over `items` with at most `limit` concurrent isolated workers,
+/// returning results in input order. Workers must only touch isolated per-case
+/// `ScriptFixture` directories and child-process environments, never `TempHome`
+/// or process-wide `setenv`.
+private func runConcurrently<Item: Sendable, Output: Sendable>(
+    _ items: [Item],
+    limit: Int = 4,
+    _ work: @escaping @Sendable (Item) throws -> Output
+) throws -> [Output] {
+    guard !items.isEmpty else { return [] }
+    let workerCount = min(max(1, limit), items.count)
+    if workerCount == 1 {
+        return try items.map(work)
+    }
+    let state = ConcurrentWorkState<Output>(count: items.count)
+    let group = DispatchGroup()
+    let queue = DispatchQueue(label: "insomnia.test.script.workers", qos: .userInitiated, attributes: .concurrent)
+    for _ in 0..<workerCount {
+        group.enter()
+        queue.async {
+            defer { group.leave() }
+            while true {
+                let index: Int? = state.lock.withLock {
+                    guard state.nextIndex < items.count else { return nil }
+                    let i = state.nextIndex
+                    state.nextIndex += 1
+                    return i
+                }
+                guard let index else { return }
+                let result = Result { try work(items[index]) }
+                state.lock.withLock {
+                    state.results[index] = result
+                }
+            }
+        }
+    }
+    group.wait()
+    return try state.results.enumerated().map { idx, res in
+        guard let res else { throw FixtureError("missing concurrent result at index \(idx)") }
+        return try res.get()
+    }
+}
+
+private func runConcurrentlyAsync<Item: Sendable, Output: Sendable>(
+    _ items: [Item],
+    limit: Int = 4,
+    _ work: @escaping @Sendable (Item) throws -> Output
+) async throws -> [Output] {
+    try await withCheckedThrowingContinuation { continuation in
+        DispatchQueue.global(qos: .userInitiated).async {
+            continuation.resume(with: Result { try runConcurrently(items, limit: limit, work) })
+        }
+    }
+}
+
+private enum SharedFakeBinCleanup {
+    nonisolated(unsafe) static var directoryPath: UnsafeMutablePointer<CChar>?
+    static let toolNames = [
+        "sudo", "pmset", "swift", "mv", "rm", "rmdir", "mktemp", "mkdir",
+        "csrutil", "codesign", "ps", "kill", "sysctl", "chmod", "Insomnia",
+        "date", "defaults", "pgrep", "pkill", "osascript", "launchctl",
+    ]
+    static func register(_ dir: URL) {
+        directoryPath = strdup(dir.path)
+        atexit {
+            guard let raw = SharedFakeBinCleanup.directoryPath else { return }
+            let base = String(cString: raw)
+            _ = chmod(raw, 0o755)
+            for name in SharedFakeBinCleanup.toolNames {
+                _ = unlink("\(base)/\(name)")
+            }
+            _ = rmdir(raw)
+        }
+    }
+}
+
 /// A throwaway tree:
 ///   root/home              INSOMNIA_HOME (session.json, state.json, Logs/, LaunchAgents/)
-///   root/bin               recording fakes
+///   shared bin/            read-only recording fakes shared across fixtures via INSOMNIA_FX_ROOT
 ///   root/repo/scripts      patched copies of backstop.sh and uninstall.sh
 ///   root/Applications      fake Insomnia.app bundle
 ///   root/etc/sudoers.d     fake sudoers rule
@@ -6649,8 +7318,10 @@ private final class ScriptFixture {
     let app: URL
     let sudoers: URL
     let callsLog: URL
-    let bootUUID = "0F0F0F0F-1111-2222-3333-444444444444"
-    let uid = String(getuid())
+    static let defaultBootUUID = "0F0F0F0F-1111-2222-3333-444444444444"
+    let bootUUID = ScriptFixture.defaultBootUUID
+    static let processUID = String(getuid())
+    let uid = ScriptFixture.processUID
 
     var backstop: URL { repoScripts.appendingPathComponent("backstop.sh") }
     var uninstall: URL { repoScripts.appendingPathComponent("uninstall.sh") }
@@ -6666,18 +7337,21 @@ private final class ScriptFixture {
     /// The writable copy installs before the sealed layout left here.
     var legacyBackstop: URL { home.appendingPathComponent("backstop.sh") }
     /// What the fake codesign prints as the bundle's designated requirement.
-    let requirement = "cdhash H\"0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c\""
+    static let requirement = "cdhash H\"0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c\""
+    var requirement: String { Self.requirement }
     var logFile: URL { home.appendingPathComponent("Logs/insomnia.log") }
     var plist: URL { home.appendingPathComponent("LaunchAgents/com.insomnia.backstop.plist") }
     var fakePmset: String { bin.appendingPathComponent("pmset").path }
-    /// The fake app binary backstop.sh calls for `--resume-frozen`.
-    var fakeInsomnia: URL { bin.appendingPathComponent("Insomnia") }
+    /// The fake app binary backstop.sh calls for `--resume-frozen`. Placed
+    /// in each fixture's root as a link to the shared read-only fake so tests
+    /// that delete or relocate it never mutate the shared template.
+    var fakeInsomnia: URL { root.appendingPathComponent("Insomnia") }
     /// The installed bundle's Info.plist. As in production, both scripts
     /// read this one file: uninstall.sh to pick a backstop, and the
-    /// backstop copies before they run the fake binary. writeFakes makes it
+    /// backstop copies before they run the fake binary. init makes it
     /// declare InsomniaResumeFrozenVersion 1. The fake binary itself stays
-    /// in `bin`, so installMachinery and install.sh can put their own
-    /// Contents/MacOS/Insomnia in the bundle.
+    /// outside the bundle, so installMachinery and install.sh can put their
+    /// own Contents/MacOS/Insomnia in the bundle.
     var appInfo: URL { app.appendingPathComponent("Contents/Info.plist") }
     /// The app's own process, which the fake pgrep finds by default when it
     /// exits 0 (see insomniaProcesses).
@@ -6690,21 +7364,32 @@ private final class ScriptFixture {
     private let fm = FileManager.default
 
     init() throws {
+        bin = try Self.sharedBinResult.get()
         root = fm.temporaryDirectory.appendingPathComponent("insomnia-script-tests-\(UUID().uuidString)", isDirectory: true)
         home = root.appendingPathComponent("home", isDirectory: true)
-        bin = root.appendingPathComponent("bin", isDirectory: true)
         repoScripts = root.appendingPathComponent("repo/scripts", isDirectory: true)
         appsDir = root.appendingPathComponent("Applications", isDirectory: true)
         app = appsDir.appendingPathComponent("Insomnia.app", isDirectory: true)
         sudoers = root.appendingPathComponent("etc/sudoers.d/insomnia")
         callsLog = root.appendingPathComponent("calls.log")
-        for dir in [home, bin, repoScripts, appsDir] {
+        for dir in [home, repoScripts, appsDir] {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
         // repo/ is a source checkout to install.sh and uninstall.sh: their
         // folder is scripts/, with Package.swift one level up.
         try "// swift-tools-version: 6.2\n".write(to: root.appendingPathComponent("repo/Package.swift"), atomically: true, encoding: .utf8)
-        try writeFakes()
+        let sharedInsomnia = bin.appendingPathComponent("Insomnia")
+        do {
+            try fm.linkItem(at: sharedInsomnia, to: fakeInsomnia)
+        } catch {
+            try fm.copyItem(at: sharedInsomnia, to: fakeInsomnia)
+        }
+        try fm.createDirectory(at: appInfo.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Self.infoPlist(resumeFrozenVersion: "1").write(to: appInfo, atomically: true, encoding: .utf8)
+        // The app's own process, which pgrep finds by default. Ad hoc
+        // signed, as install.sh signs it, it does not meet Kong's client's
+        // requirement, so codesign exits 3 for it.
+        try insomniaProcesses([(appPid, 3)])
         try writeScriptCopies()
         try bootUUID.write(to: root.appendingPathComponent("boot.uuid"), atomically: true, encoding: .utf8)
     }
@@ -6846,28 +7531,38 @@ private final class ScriptFixture {
             .appendingPathComponent("scripts", isDirectory: true)
     }
 
-    private func writeScriptCopies() throws {
-        let src = Self.productionScripts
+    private struct ProductionScripts: Sendable {
+        let install: String
+        let backstopSharedPatched: String
+        let uninstallSharedPatched: String
+        let buildAppPatched: String
+        let installSharedPatched: String
+    }
+
+    private static let cachedProductionScripts: Result<ProductionScripts, Error> = Result {
+        let bin = try sharedBinResult.get()
+        let src = productionScripts
         let backstopText = try String(contentsOf: src.appendingPathComponent("backstop.sh"), encoding: .utf8)
-        try Self.patch(backstopText, [
-            "PMSET": fakePmset,
+        let uninstallText = try String(contentsOf: src.appendingPathComponent("uninstall.sh"), encoding: .utf8)
+        let buildText = try String(contentsOf: src.appendingPathComponent("build-app.sh"), encoding: .utf8)
+        let installText = try String(contentsOf: src.appendingPathComponent("install.sh"), encoding: .utf8)
+
+        let backstopSharedPatched = try patch(backstopText, [
+            "PMSET": bin.appendingPathComponent("pmset").path,
             "SUDO": bin.appendingPathComponent("sudo").path,
             "PS": bin.appendingPathComponent("ps").path,
             "KILL": bin.appendingPathComponent("kill").path,
             "SYSCTL": bin.appendingPathComponent("sysctl").path,
             "CHMOD": bin.appendingPathComponent("chmod").path,
-            "INSOMNIA_BIN": fakeInsomnia.path,
-            "INSOMNIA_INFO": appInfo.path,
             "DEFAULTS": bin.appendingPathComponent("defaults").path,
             "DATE": bin.appendingPathComponent("date").path,
             "MV": bin.appendingPathComponent("mv").path,
-            "LOCK_TIMEOUT_SECONDS": "1",
+            "LOCK_TIMEOUT_SECONDS": "0",
             "COMMAND_TIMEOUT_SECONDS": "1",
             "KILL_GRACE_SECONDS": "1",
-        ]).write(to: backstop, atomically: true, encoding: .utf8)
+        ])
 
-        let uninstallText = try String(contentsOf: src.appendingPathComponent("uninstall.sh"), encoding: .utf8)
-        try Self.patch(uninstallText, [
+        let uninstallSharedPatched = try patch(uninstallText, [
             "PGREP": bin.appendingPathComponent("pgrep").path,
             "OSASCRIPT": bin.appendingPathComponent("osascript").path,
             "LAUNCHCTL": bin.appendingPathComponent("launchctl").path,
@@ -6875,39 +7570,18 @@ private final class ScriptFixture {
             "CODESIGN": bin.appendingPathComponent("codesign").path,
             "DEFAULTS": bin.appendingPathComponent("defaults").path,
             "KILL": bin.appendingPathComponent("kill").path,
-            "APP": app.path,
-            "SUDOERS": sudoers.path,
-            "LOCK_TIMEOUT_SECONDS": "1",
+            "LOCK_TIMEOUT_SECONDS": "0",
             "QUIT_WAIT_SECONDS": "1",
             "CALL_TIMEOUT_SECONDS": "5",
-        ]).write(to: uninstall, atomically: true, encoding: .utf8)
+        ])
 
-        // build-app.sh (run by install.sh from $ROOT/scripts): build and
-        // signing go to the fakes.
-        let buildText = try String(contentsOf: src.appendingPathComponent("build-app.sh"), encoding: .utf8)
-        let buildApp = repoScripts.appendingPathComponent("build-app.sh")
-        try Self.patch(buildText, [
+        let buildAppPatched = try patch(buildText, [
             "SWIFT": bin.appendingPathComponent("swift").path,
             "CODESIGN": bin.appendingPathComponent("codesign").path,
-        ]).write(to: buildApp, atomically: true, encoding: .utf8)
-        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: buildApp.path)
+        ])
 
-        try writeInstallCopies(extraConstants: [:])
-    }
-
-    /// install.sh: every $HOME-derived path and every tool is redirected
-    /// into the fixture (signing, sudo, launchctl included; the build goes
-    /// through the patched build-app.sh above). Tests that need another
-    /// constant (the real CODESIGN) rewrite both copies with it.
-    func writeInstallCopies(extraConstants: [String: String]) throws {
-        let installText = try String(contentsOf: Self.productionScripts.appendingPathComponent("install.sh"), encoding: .utf8)
-        let patchedInstall = try Self.patch(installText, [
+        let installSharedPatched = try patch(installText, [
             "QUIT_WAIT_SECONDS": "1",
-            "APP_DIR": appsDir.path,
-            "APP_SUPPORT": home.path,
-            "LOG_DIR": home.appendingPathComponent("Logs").path,
-            "LAUNCH_AGENTS": home.appendingPathComponent("LaunchAgents").path,
-            "SUDOERS": sudoers.path,
             "PGREP": bin.appendingPathComponent("pgrep").path,
             "KILL": bin.appendingPathComponent("kill").path,
             "OSASCRIPT": bin.appendingPathComponent("osascript").path,
@@ -6922,9 +7596,81 @@ private final class ScriptFixture {
             "MKTEMP": bin.appendingPathComponent("mktemp").path,
             "MKDIR": bin.appendingPathComponent("mkdir").path,
             "CHMOD": bin.appendingPathComponent("chmod").path,
-            "LOCK_TIMEOUT_SECONDS": "1",
+            "LOCK_TIMEOUT_SECONDS": "0",
             "CALL_TIMEOUT_SECONDS": "5",
-        ].merging(extraConstants) { $1 })
+        ])
+
+        return ProductionScripts(
+            install: installText,
+            backstopSharedPatched: backstopSharedPatched,
+            uninstallSharedPatched: uninstallSharedPatched,
+            buildAppPatched: buildAppPatched,
+            installSharedPatched: installSharedPatched
+        )
+    }
+
+    private func writeScriptCopies() throws {
+        let scripts = try Self.cachedProductionScripts.get()
+        try Self.patch(scripts.backstopSharedPatched, [
+            "INSOMNIA_BIN": fakeInsomnia.path,
+            "INSOMNIA_INFO": appInfo.path,
+        ]).write(to: backstop, atomically: true, encoding: .utf8)
+
+        try Self.patch(scripts.uninstallSharedPatched, [
+            "APP": app.path,
+            "SUDOERS": sudoers.path,
+        ]).write(to: uninstall, atomically: true, encoding: .utf8)
+
+        // build-app.sh (run by install.sh from $ROOT/scripts): build and
+        // signing go to the fakes.
+        let buildApp = repoScripts.appendingPathComponent("build-app.sh")
+        try scripts.buildAppPatched.write(to: buildApp, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: buildApp.path)
+
+        try writeInstallCopies(extraConstants: [:])
+    }
+
+    /// install.sh: every $HOME-derived path and every tool is redirected
+    /// into the fixture (signing, sudo, launchctl included; the build goes
+    /// through the patched build-app.sh above). Tests that need another
+    /// constant (the real CODESIGN) rewrite both copies with it.
+    func writeInstallCopies(extraConstants: [String: String]) throws {
+        let scripts = try Self.cachedProductionScripts.get()
+        let patchedInstall: String
+        if extraConstants.isEmpty {
+            patchedInstall = try Self.patch(scripts.installSharedPatched, [
+                "APP_DIR": appsDir.path,
+                "APP_SUPPORT": home.path,
+                "LOG_DIR": home.appendingPathComponent("Logs").path,
+                "LAUNCH_AGENTS": home.appendingPathComponent("LaunchAgents").path,
+                "SUDOERS": sudoers.path,
+            ])
+        } else {
+            patchedInstall = try Self.patch(scripts.install, [
+                "QUIT_WAIT_SECONDS": "1",
+                "APP_DIR": appsDir.path,
+                "APP_SUPPORT": home.path,
+                "LOG_DIR": home.appendingPathComponent("Logs").path,
+                "LAUNCH_AGENTS": home.appendingPathComponent("LaunchAgents").path,
+                "SUDOERS": sudoers.path,
+                "PGREP": bin.appendingPathComponent("pgrep").path,
+                "KILL": bin.appendingPathComponent("kill").path,
+                "OSASCRIPT": bin.appendingPathComponent("osascript").path,
+                "LAUNCHCTL": bin.appendingPathComponent("launchctl").path,
+                "SUDO": bin.appendingPathComponent("sudo").path,
+                "CODESIGN": bin.appendingPathComponent("codesign").path,
+                "CSRUTIL": bin.appendingPathComponent("csrutil").path,
+                "SYSCTL": bin.appendingPathComponent("sysctl").path,
+                "MV": bin.appendingPathComponent("mv").path,
+                "RM": bin.appendingPathComponent("rm").path,
+                "RMDIR": bin.appendingPathComponent("rmdir").path,
+                "MKTEMP": bin.appendingPathComponent("mktemp").path,
+                "MKDIR": bin.appendingPathComponent("mkdir").path,
+                "CHMOD": bin.appendingPathComponent("chmod").path,
+                "LOCK_TIMEOUT_SECONDS": "0",
+                "CALL_TIMEOUT_SECONDS": "5",
+            ].merging(extraConstants) { $1 })
+        }
         try patchedInstall.write(to: install, atomically: true, encoding: .utf8)
         // The redirected copy runs past the INSOMNIA_HOME refusal: that
         // variable is what makes the backstop copy it installs act on the
@@ -7009,14 +7755,28 @@ private final class ScriptFixture {
         """
     }
 
-    private func writeFake(_ name: String, _ body: String) throws {
-        let url = bin.appendingPathComponent(name)
-        try TestScripts.write("#!/bin/bash\n" + body, to: url)
+    private static let sharedBinResult: Result<URL, Error> = Result {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("insomnia-script-fakes-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try writeSharedFakes(to: dir)
+        for name in SharedFakeBinCleanup.toolNames {
+            try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.appendingPathComponent(name).path)
+        }
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
+        SharedFakeBinCleanup.register(dir)
+        return dir
     }
 
-    private func writeFakes() throws {
-        let calls = callsLog.path
-        let r = root.path
+    private static func writeFake(
+        _ name: String, _ body: String, in bin: URL,
+        file: StaticString = #fileID, line: UInt = #line
+    ) throws {
+        let url = bin.appendingPathComponent(name)
+        try TestScripts.write("#!/bin/bash\n" + body, to: url, file: file, line: line)
+    }
+
+    private static func writeSharedFakes(to bin: URL) throws {
         // sudo: `-n <cmd>` is the pmset path and succeeds or fails by mode
         // without running anything. `rm`/`test` run unprivileged, and only
         // on a path inside the fixture.
@@ -7037,8 +7797,11 @@ private final class ScriptFixture {
         // pmset, so an installer that validated the wrong path or an empty
         // heredoc cannot pass here.
         try writeFake("sudo", """
-        printf 'sudo %s\\n' "$*" >> "\(calls)"
-        mode="$(cat "\(r)/sudo.mode" 2>/dev/null || echo ok)"
+        r="${INSOMNIA_FX_ROOT:?}"
+        calls="$r/calls.log"
+        printf 'sudo %s\\n' "$*" >> "$calls"
+        mode=ok
+        if [[ -f "$r/sudo.mode" ]]; then mode=""; IFS= read -r mode < "$r/sudo.mode" || true; fi
         \(sudoHangHere())
         \(lockHeldHere())
         # "ignore-term" and "closes-fd9" behave like a pmset that ignores
@@ -7061,15 +7824,15 @@ private final class ScriptFixture {
               case "$mode" in
                 ok) exit 0 ;;
                 hang) exec /bin/sleep 60 ;;
-                ignore-term) trap '' TERM; deadline=$(( $(date +%s) + 60 ))
-                  while [[ ! -e "\(r)/release" && -d "\(r)" && $(date +%s) -lt $deadline ]]; do /bin/sleep 0.1; done
-                  if [[ -e "\(r)/release" ]]; then echo released > "\(r)/command.ended"
-                  elif [[ -d "\(r)" ]]; then echo watchdog > "\(r)/command.ended"; fi
+                ignore-term) trap '' TERM; deadline=$(( SECONDS + 60 ))
+                  while [[ ! -e "$r/release" && -d "$r" && $SECONDS -lt $deadline ]]; do /bin/sleep 0.1; done
+                  if [[ -e "$r/release" ]]; then echo released > "$r/command.ended"
+                  elif [[ -d "$r" ]]; then echo watchdog > "$r/command.ended"; fi
                   exit 0 ;;
-                closes-fd9) exec 9<&-; trap '' TERM; deadline=$(( $(date +%s) + 60 ))
-                  while [[ ! -e "\(r)/release" && -d "\(r)" && $(date +%s) -lt $deadline ]]; do /bin/sleep 0.1; done
-                  if [[ -e "\(r)/release" ]]; then echo released > "\(r)/command.ended"
-                  elif [[ -d "\(r)" ]]; then echo watchdog > "\(r)/command.ended"; fi
+                closes-fd9) exec 9<&-; trap '' TERM; deadline=$(( SECONDS + 60 ))
+                  while [[ ! -e "$r/release" && -d "$r" && $SECONDS -lt $deadline ]]; do /bin/sleep 0.1; done
+                  if [[ -e "$r/release" ]]; then echo released > "$r/command.ended"
+                  elif [[ -d "$r" ]]; then echo watchdog > "$r/command.ended"; fi
                   exit 0 ;;
                 # "logs-term": like "ignore-term", and every SIGTERM it gets
                 # is logged as "sudo SIGTERM" (see sudoHangHere).
@@ -7077,13 +7840,13 @@ private final class ScriptFixture {
                 # "drops-fd9-logs-signals": like "logs-term", after closing
                 # its fd 9 the way sudo does, and every SIGHUP it gets is
                 # logged as "sudo SIGHUP".
-                drops-fd9-logs-signals) exec 9<&-; trap 'echo "sudo SIGHUP" >> "\(calls)"' HUP; hang_on_term ignore ;;
+                drops-fd9-logs-signals) exec 9<&-; trap 'echo "sudo SIGHUP" >> "$calls"' HUP; hang_on_term ignore ;;
                 # "signals-self": for SIGTERM and then SIGHUP, a shell that
                 # inherits this command's signal actions sends itself the
                 # signal and, if it is still there afterwards, logs "sudo
                 # SURVIVED <signal>". Then it exits 0.
-                signals-self) for s in TERM HUP; do /bin/bash -c "kill -$s \\$\\$; echo 'sudo SURVIVED $s' >> '\(calls)'"; done
-                  printf 'sudo SIGNALS-CHECKED\\n' >> "\(calls)"; exit 0 ;;
+                signals-self) for s in TERM HUP; do /bin/bash -c 'kill -"$1" $$; printf "sudo SURVIVED %s\\n" "$1" >> "$2"' bash "$s" "$calls"; done
+                  printf 'sudo SIGNALS-CHECKED\\n' >> "$calls"; exit 0 ;;
                 # "status-delayed": finds the status files of the backstop
                 # call that runs it (the .pid file holding its own pid),
                 # changes two of them and exits 0. The .pid file then names
@@ -7094,15 +7857,19 @@ private final class ScriptFixture {
                 # FIFO to read it (see drainStatusFIFOs).
                 status-delayed) base=""
                   for (( i = 0; i < 50; i++ )); do
-                    for f in "\(home.path)"/.backstop.*.pid; do
-                      if [[ "$(cat "$f" 2>/dev/null)" == "$$" ]]; then base="${f%.pid}"; break 2; fi
+                    for f in "$r/home"/.backstop.*.pid; do
+                      pid_val=""
+                      if [[ -f "$f" ]]; then IFS= read -r pid_val < "$f" || true; fi
+                      if [[ "$pid_val" == "$$" ]]; then base="${f%.pid}"; break 2; fi
                     done
                     /bin/sleep 0.1
                   done
                   [[ -n "$base" ]] || exit 0
-                  cat "\(r)/sentinel.pid" > "$base.pid"
+                  spid=""
+                  IFS= read -r spid < "$r/sentinel.pid" || true
+                  printf '%s\\n' "$spid" > "$base.pid"
                   /usr/bin/mkfifo "$base.rc"
-                  printf 'sudo STATUS-DELAYED\\n' >> "\(calls)"
+                  printf 'sudo STATUS-DELAYED\\n' >> "$calls"
                   exit 0 ;;
                 *) exit 1 ;;
               esac ;;
@@ -7110,75 +7877,91 @@ private final class ScriptFixture {
             if [[ "$mode" == auth-fail ]]; then echo "sudo: 3 incorrect password attempts" >&2; exit 1; fi
             # "swap-prebuilt": someone replaces the --app bundle at its path
             # (writePrebuiltApp's dist/Insomnia.app) while the password prompt waits.
-            if [[ "$mode" == swap-prebuilt ]]; then printf 'swapped' > "\(r)/dist/Insomnia.app/Contents/MacOS/Insomnia"; fi
+            if [[ "$mode" == swap-prebuilt ]]; then printf 'swapped' > "$r/dist/Insomnia.app/Contents/MacOS/Insomnia"; fi
             f=""; for a in "$@"; do f="$a"; done
             # Rejects unless the file is non-empty and has the rule.
-            # shellcheck disable=SC2015
-            [[ -s "$f" ]] && grep -q 'NOPASSWD: /usr/bin/pmset' "$f" || { printf 'sudo VISUDO-REJECTED %s\\n' "$*" >> "\(calls)"; exit 1; }
+            has_rule=0
+            if [[ -s "$f" ]]; then
+              while IFS= read -r line || [[ -n "$line" ]]; do
+                if [[ "$line" == *'NOPASSWD: /usr/bin/pmset'* ]]; then has_rule=1; break; fi
+              done < "$f"
+            fi
+            if (( has_rule == 0 )); then
+              printf 'sudo VISUDO-REJECTED %s\\n' "$*" >> "$calls"
+              exit 1
+            fi
             exit 0 ;;
           install)
             if [[ "$mode" == auth-fail ]]; then echo "sudo: 3 incorrect password attempts" >&2; exit 1; fi
             src=""; dst=""
             for a in "$@"; do src="$dst"; dst="$a"; done
-            case "$dst" in "\(r)"/*) /bin/mkdir -p "$(dirname "$dst")"; /bin/cp "$src" "$dst"; exit 0 ;; esac
-            printf 'sudo REFUSED %s\\n' "$*" >> "\(calls)"; exit 1 ;;
+            case "$dst" in "$r"/*) /bin/mkdir -p "${dst%/*}"; /bin/cp "$src" "$dst"; exit 0 ;; esac
+            printf 'sudo REFUSED %s\\n' "$*" >> "$calls"; exit 1 ;;
           rm|test)
             for a in "$@"; do
-              case "$a" in "\(r)"/*) exec "$@" ;; esac
+              case "$a" in "$r"/*) exec "$@" ;; esac
             done
-            printf 'sudo REFUSED %s\\n' "$*" >> "\(calls)"; exit 1 ;;
+            printf 'sudo REFUSED %s\\n' "$*" >> "$calls"; exit 1 ;;
           *) exit 1 ;;
         esac
-        """)
+        """, in: bin)
         try writeFake("pmset", """
-        printf 'pmset DIRECT %s\\n' "$*" >> "\(calls)"
+        calls="${INSOMNIA_FX_ROOT:?}/calls.log"
+        printf 'pmset DIRECT %s\\n' "$*" >> "$calls"
         exit 99
-        """)
+        """, in: bin)
         // swift / codesign: install.sh's build and signing steps, redirected
         // to a fake binary inside the fixture.
         try writeFake("swift", """
-        printf 'swift %s\\n' "$*" >> "\(calls)"
-        for a in "$@"; do [[ "$a" == --show-bin-path ]] && { echo "\(r)/binroot"; exit 0; }; done
+        r="${INSOMNIA_FX_ROOT:?}"
+        calls="$r/calls.log"
+        printf 'swift %s\\n' "$*" >> "$calls"
+        for a in "$@"; do [[ "$a" == --show-bin-path ]] && { printf '%s/binroot\\n' "$r"; exit 0; }; done
         exit 0
-        """)
+        """, in: bin)
         // mv: install.sh's and backstop.sh's MV. Runs /bin/mv unless a line
         // of mv.fail, "<from pattern>|<to pattern>" (bash globs), matches the
         // move; then it logs "mv FAILED <from> <to>" and exits 1 like a
         // refused rename, and both paths stay as they were.
         try writeFake("mv", """
+        r="${INSOMNIA_FX_ROOT:?}"
+        calls="$r/calls.log"
         args=(); for a in "$@"; do [[ "$a" == -* ]] || args+=("$a"); done
         from="${args[0]:-}"; to="${args[1]:-}"
-        if [[ -f "\(r)/mv.fail" ]]; then
+        if [[ -f "$r/mv.fail" ]]; then
           while IFS='|' read -r f t; do
             # The patterns are globs, so they stay unquoted.
             # shellcheck disable=SC2053
             if [[ -n "$f" && "$from" == $f && "$to" == $t ]]; then
-              printf 'mv FAILED %s %s\\n' "$from" "$to" >> "\(calls)"
+              printf 'mv FAILED %s %s\\n' "$from" "$to" >> "$calls"
               echo "mv: rename $from to $to: Permission denied" >&2
               exit 1
             fi
-          done < "\(r)/mv.fail"
+          done < "$r/mv.fail"
         fi
         exec /bin/mv "$@"
-        """)
+        """, in: bin)
         // rm, rmdir, mktemp, mkdir: install.sh's RM, RMDIR, MKTEMP and MKDIR.
         // Each call is logged and then made by the real tool, so a test can
         // tell a file removed or created through the fixed-path variable from
         // one handled by a bare name. (Its CHMOD is the chmod fake below.)
         for (tool, real) in [("rm", "/bin/rm"), ("rmdir", "/bin/rmdir"), ("mktemp", "/usr/bin/mktemp"), ("mkdir", "/bin/mkdir")] {
             try writeFake(tool, """
-            printf '\(tool)%s\\n' "${*:+ $*}" >> "\(calls)"
+            calls="${INSOMNIA_FX_ROOT:?}/calls.log"
+            printf '\(tool)%s\\n' "${*:+ $*}" >> "$calls"
             exec \(real) "$@"
-            """)
+            """, in: bin)
         }
         try writeFake("csrutil", """
-        mode="$(cat "\(r)/csrutil.mode" 2>/dev/null || echo enabled)"
+        r="${INSOMNIA_FX_ROOT:?}"
+        mode=enabled
+        if [[ -f "$r/csrutil.mode" ]]; then mode=""; IFS= read -r mode < "$r/csrutil.mode" || true; fi
         case "$mode" in
           fail) echo 'System Integrity Protection status: enabled.'; exit 1 ;;
           unknown) echo 'System Integrity Protection status: unknown (Custom Configuration).' ;;
           *) echo "System Integrity Protection status: $mode." ;;
         esac
-        """)
+        """, in: bin)
         // codesign: signing is recorded and succeeds. `-d -r-` prints a
         // fixed designated requirement the way codesign does (on stderr,
         // with the "# " an implicit requirement carries). `-dvv` describes
@@ -7201,30 +7984,40 @@ private final class ScriptFixture {
         // (apiClientRequirement), logs "codesign BAD-REQUIREMENT", which
         // fails the test (see tearDown), and exits 64.
         try writeFake("codesign", """
-        printf 'codesign %s\\n' "$*" >> "\(calls)"
-        mode="$(cat "\(r)/codesign.mode" 2>/dev/null || echo ok)"
+        r="${INSOMNIA_FX_ROOT:?}"
+        calls="$r/calls.log"
+        printf 'codesign %s\\n' "$*" >> "$calls"
+        mode=ok
+        if [[ -f "$r/codesign.mode" ]]; then mode=""; IFS= read -r mode < "$r/codesign.mode" || true; fi
         \(hangHere("codesign"))
         \(lockHeldHere())
         target=""; for a in "$@"; do target="$a"; done
         if [[ "$1" == --verify && "$target" =~ ^[0-9]+$ ]]; then
           if [[ $# != 3 || "$2" != '-R=\(Self.apiClientRequirement)' ]]; then
-            echo "codesign BAD-REQUIREMENT" >> "\(calls)"
+            echo "codesign BAD-REQUIREMENT" >> "$calls"
             echo "fake codesign: pid $target checked against another requirement: $*" >&2
             exit 64
           fi
-          pidmode="$(cat "\(r)/codesign-pid.mode" 2>/dev/null || echo ok)"
+          pidmode=ok
+          if [[ -f "$r/codesign-pid.mode" ]]; then pidmode=""; IFS= read -r pidmode < "$r/codesign-pid.mode" || true; fi
           if [[ "$pidmode" == hang ]]; then hang_here; fi
           if [[ "$pidmode" == fail ]]; then echo "codesign: internal error in Code Signing subsystem" >&2; exit 1; fi
-          if [[ ! -f "\(r)/codesign.pid/$3" ]]; then echo "$3: No such process" >&2; exit 1; fi
-          status="$(head -n 1 "\(r)/codesign.pid/$3")"
-          tail -n +2 "\(r)/codesign.pid/$3" >&2
+          if [[ ! -f "$r/codesign.pid/$3" ]]; then echo "$3: No such process" >&2; exit 1; fi
+          status=1
+          {
+            IFS= read -r status || true
+            while IFS= read -r line || [[ -n "$line" ]]; do
+              printf '%s\\n' "$line" >&2
+            done
+          } < "$r/codesign.pid/$3"
           exit "$status"
         fi
-        signing="$(cat "\(r)/codesign.signing" 2>/dev/null || echo adhoc)"
+        signing=adhoc
+        if [[ -f "$r/codesign.signing" ]]; then signing=""; IFS= read -r signing < "$r/codesign.signing" || true; fi
         last=""; deep=0; pinned=0; for a in "$@"; do last="$a"; [[ "$a" == --deep ]] && deep=1; [[ "$a" == -R=* ]] && pinned=1; done
         for a in "$@"; do
           case "$a" in
-            -r-) echo "Executable=$last/Contents/MacOS/Insomnia" >&2; echo '# designated => \(requirement)' >&2; exit 0 ;;
+            -r-) echo "Executable=$last/Contents/MacOS/Insomnia" >&2; echo '# designated => \(Self.requirement)' >&2; exit 0 ;;
             -dvv) echo "Executable=$last/Contents/MacOS/Insomnia" >&2; echo "Identifier=com.kgarg.insomnia" >&2
                   case "$signing" in
                     developer-id:*) echo "Authority=Developer ID Application: Tester (${signing#developer-id:})" >&2
@@ -7237,33 +8030,46 @@ private final class ScriptFixture {
             --verify)
               if [[ "$mode" == verify-hangs ]]; then hang_here; fi
               if [[ "$mode" == verify-hangs-under-lock ]] && lock_held; then hang_here; fi
-              if [[ -f "\(r)/codesign.rejects" ]] && grep -qxF -- "$last" "\(r)/codesign.rejects"; then echo "$last: does not satisfy its designated Requirement" >&2; exit 3; fi
+              if [[ -f "$r/codesign.rejects" ]]; then
+                while IFS= read -r rej || [[ -n "$rej" ]]; do
+                  if [[ "$rej" == "$last" ]]; then
+                    echo "$last: does not satisfy its designated Requirement" >&2
+                    exit 3
+                  fi
+                done < "$r/codesign.rejects"
+              fi
               if [[ "$mode" == verify-fails || ( "$mode" == deep-verify-fails && $deep == 1 ) || ( "$mode" == requirement-verify-fails && $pinned == 1 ) ]]; then echo "$last: a sealed resource is missing or invalid" >&2; exit 1; fi
               exit 0 ;;
           esac
         done
         exit 0
-        """)
+        """, in: bin)
         // ps: answers from ps.table. Modes: "fail" (exit 2 with an error
         // line, like a broken ps) and "garbage" (exit 0 with nonsense).
         try writeFake("ps", """
-        printf 'ps %s\\n' "$*" >> "\(calls)"
-        mode="$(cat "\(r)/ps.mode" 2>/dev/null || echo ok)"
+        r="${INSOMNIA_FX_ROOT:?}"
+        calls="$r/calls.log"
+        printf 'ps %s\\n' "$*" >> "$calls"
+        mode=ok
+        if [[ -f "$r/ps.mode" ]]; then mode=""; IFS= read -r mode < "$r/ps.mode" || true; fi
         if [[ "$mode" == fail ]]; then echo "ps: cannot read process table" >&2; exit 2; fi
         if [[ "$mode" == garbage ]]; then echo "not a process line"; exit 0; fi
         pid=""; for a in "$@"; do pid="$a"; done
-        [[ -f "\(r)/ps.table" ]] || exit 1
+        [[ -f "$r/ps.table" ]] || exit 1
         while IFS='|' read -r p lstart stat uid; do
           if [[ "$p" == "$pid" ]]; then printf '%s %s %s\\n' "$lstart" "$stat" "$uid"; exit 0; fi
-        done < "\(r)/ps.table"
+        done < "$r/ps.table"
         exit 1
-        """)
+        """, in: bin)
         try writeFake("kill", """
-        printf 'kill %s\\n' "$*" >> "\(calls)"
-        fail="$(cat "\(r)/kill.fail.mode" 2>/dev/null || true)"
+        r="${INSOMNIA_FX_ROOT:?}"
+        calls="$r/calls.log"
+        printf 'kill %s\\n' "$*" >> "$calls"
+        fail=""
+        if [[ -f "$r/kill.fail.mode" ]]; then IFS= read -r fail < "$r/kill.fail.mode" || true; fi
         for f in $fail; do [[ "$f" == "${2:-}" ]] && exit 1; done
         exit 0
-        """)
+        """, in: bin)
         // sysctl: `-n kern.bootsessionuuid` reads boot.uuid and is not
         // logged (backstop.sh asks on every run; it changes nothing).
         // `-n hw.optional.arm64` is logged and reads 1, an Apple Silicon Mac
@@ -7271,28 +8077,40 @@ private final class ScriptFixture {
         // reads 0; "intel-missing" fails the way sysctl does for a key the
         // Mac lacks.
         try writeFake("sysctl", """
+        r="${INSOMNIA_FX_ROOT:?}"
+        calls="$r/calls.log"
         if [[ "$*" == "-n hw.optional.arm64" ]]; then
-          printf 'sysctl %s\\n' "$*" >> "\(calls)"
-          case "$(cat "\(r)/sysctl.mode" 2>/dev/null || echo ok)" in
+          printf 'sysctl %s\\n' "$*" >> "$calls"
+          mode=ok
+          if [[ -f "$r/sysctl.mode" ]]; then mode=""; IFS= read -r mode < "$r/sysctl.mode" || true; fi
+          case "$mode" in
             intel-0) echo 0 ;;
             intel-missing) echo "sysctl: unknown oid 'hw.optional.arm64'" >&2; exit 1 ;;
             *) echo 1 ;;
           esac
           exit 0
         fi
-        cat "\(r)/boot.uuid"
-        """)
+        [[ -f "$r/boot.uuid" ]] || exit 1
+        boot_uuid=""
+        IFS= read -r boot_uuid < "$r/boot.uuid" || true
+        printf '%s' "$boot_uuid"
+        """, in: bin)
         // chmod: recorded in chmod.calls, apart from calls.log, then run for
         // real so the modes still change. A path listed in chmod.fail fails
         // the way an immutable file does.
         try writeFake("chmod", """
-        printf 'chmod %s\\n' "$*" >> "\(r)/chmod.calls"
-        if [[ -f "\(r)/chmod.fail" ]] && grep -qxF -- "${2:-}" "\(r)/chmod.fail"; then
-          echo "chmod: ${2:-}: Operation not permitted" >&2
-          exit 1
+        r="${INSOMNIA_FX_ROOT:?}"
+        printf 'chmod %s\\n' "$*" >> "$r/chmod.calls"
+        if [[ -f "$r/chmod.fail" ]]; then
+          while IFS= read -r p || [[ -n "$p" ]]; do
+            if [[ "$p" == "${2:-}" ]]; then
+              echo "chmod: ${2:-}: Operation not permitted" >&2
+              exit 1
+            fi
+          done < "$r/chmod.fail"
         fi
         exec /bin/chmod "$@"
-        """)
+        """, in: bin)
         // Insomnia --resume-frozen: reads its entries from standard input,
         // one "<pid> <startedAt> <micros> <boot>" line each, and records the
         // call as "Insomnia <arguments> < <line>; <line>; ...". Answers one
@@ -7308,51 +8126,58 @@ private final class ScriptFixture {
         // needs SIGTERM ignored runs the backstop with it ignored (see
         // ScriptFixture.run): the fake inherits that from its first
         // instruction, so no trap has to be in place before the signal.
-        try fm.createDirectory(at: appInfo.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Self.infoPlist(resumeFrozenVersion: "1").write(to: appInfo, atomically: true, encoding: .utf8)
         try writeFake("Insomnia", """
+        r="${INSOMNIA_FX_ROOT:?}"
+        calls="$r/calls.log"
         input=()
         while IFS= read -r line || [[ -n "$line" ]]; do input+=("$line"); done
         joined=""
         for line in "${input[@]}"; do joined="${joined:+$joined; }$line"; done
-        printf 'Insomnia %s < %s\\n' "$*" "$joined" >> "\(calls)"
-        echo "$PPID" > "\(r)/insomnia.ppid"
-        if [[ -e /dev/fd/9 ]]; then stat -f %i /dev/fd/9 > "\(r)/insomnia.fd9"; else : > "\(r)/insomnia.fd9"; fi
-        mode="$(cat "\(r)/insomnia.mode" 2>/dev/null || echo ok)"
+        printf 'Insomnia %s < %s\\n' "$*" "$joined" >> "$calls"
+        echo "$PPID" > "$r/insomnia.ppid"
+        if [[ -e /dev/fd/9 ]]; then stat -f %i /dev/fd/9 > "$r/insomnia.fd9"; else : > "$r/insomnia.fd9"; fi
+        mode=ok
+        if [[ -f "$r/insomnia.mode" ]]; then mode=""; IFS= read -r mode < "$r/insomnia.mode" || true; fi
         if [[ "$mode" == hold ]]; then
           for (( i = 0; i < 300; i++ )); do
-            [[ -f "\(r)/insomnia.release" ]] && break
+            [[ -f "$r/insomnia.release" ]] && break
             /bin/sleep 0.1
           done
-          printf 'Insomnia released\\n' >> "\(calls)"
+          printf 'Insomnia released\\n' >> "$calls"
         fi
         if [[ "$mode" == raw ]]; then
-          cat "\(r)/insomnia.output"
-          exit "$(cat "\(r)/insomnia.status")"
+          cat "$r/insomnia.output"
+          raw_status=1
+          IFS= read -r raw_status < "$r/insomnia.status" || true
+          exit "$raw_status"
         fi
         status=0
         for line in "${input[@]}"; do
           pid="${line%% *}"
           word=resumed
-          if [[ -f "\(r)/insomnia.table" ]]; then
-            while IFS='|' read -r p w; do [[ "$p" == "$pid" ]] && word="$w"; done < "\(r)/insomnia.table"
+          if [[ -f "$r/insomnia.table" ]]; then
+            while IFS='|' read -r p w; do [[ "$p" == "$pid" ]] && word="$w"; done < "$r/insomnia.table"
           fi
           printf '%s %s\\n' "$pid" "$word"
           case "$word" in resumed|gone) ;; *) status=1 ;; esac
         done
         [[ "$mode" == hang ]] && exec /bin/sleep 300
         exit "$status"
-        """)
+        """, in: bin)
         // date: the real tool, except that with date.mode present the stamp
         // a moved-aside session.json is named after (`-u +%Y%m%dT%H%M%SZ`)
         // is the mode's text, so a test can take that exact name first.
         // Not logged: it changes nothing.
         try writeFake("date", """
-        if [[ "$*" == "-u +%Y%m%dT%H%M%SZ" && -f "\(r)/date.mode" ]]; then
-          cat "\(r)/date.mode"; echo; exit 0
+        r="${INSOMNIA_FX_ROOT:?}"
+        if [[ "$*" == "-u +%Y%m%dT%H%M%SZ" && -f "$r/date.mode" ]]; then
+          d=""
+          IFS= read -r d < "$r/date.mode" || true
+          printf '%s\\n' "$d"
+          exit 0
         fi
         exec /bin/date "$@"
-        """)
+        """, in: bin)
         // defaults: an NSAppSleepDisabled table per domain (defaults.table,
         // `domain|value` with the value as `defaults read` prints a bool: 1
         // or 0). `read` prints it or fails like the real tool when absent;
@@ -7368,26 +8193,39 @@ private final class ScriptFixture {
         // domain that exists) and "27-domain" for its "Domain ... not
         // found" (a domain with no preferences at all).
         try writeFake("defaults", """
-        printf 'defaults %s\\n' "$*" >> "\(calls)"
-        mode="$(cat "\(r)/defaults.mode" 2>/dev/null || echo ok)"
-        table="\(r)/defaults.table"
+        r="${INSOMNIA_FX_ROOT:?}"
+        calls="$r/calls.log"
+        printf 'defaults %s\\n' "$*" >> "$calls"
+        mode=ok
+        if [[ -f "$r/defaults.mode" ]]; then mode=""; IFS= read -r mode < "$r/defaults.mode" || true; fi
+        table="$r/defaults.table"
         cmd="${1:-}"; domain="${2:-}"; key="${3:-}"
         [[ "$key" == NSAppSleepDisabled ]] || { echo "fake defaults: unexpected key '$key'" >&2; exit 2; }
+        found_val=""
         lookup() {
           [[ -f "$table" ]] || return 1
           local d v
           while IFS='|' read -r d v; do
-            if [[ "$d" == "$domain" ]]; then echo "$v"; return 0; fi
+            if [[ "$d" == "$domain" ]]; then found_val="$v"; return 0; fi
           done < "$table"
           return 1
         }
         drop() {
           [[ -f "$table" ]] || return 0
-          awk -F'|' -v d="$domain" '$1 != d' "$table" > "$table.next" && mv "$table.next" "$table"
+          local lines=() d v
+          while IFS='|' read -r d v; do
+            if [[ "$d" != "$domain" ]]; then lines+=("$d|$v"); fi
+          done < "$table"
+          : > "$table"
+          if (( ${#lines[@]} > 0 )); then
+            printf '%s\\n' "${lines[@]}" > "$table"
+          fi
         }
         failing() { [[ "$mode" == fail || "$mode" == "fail:$domain" ]]; }
         absent() {
-          case "$(cat "\(r)/defaults.wording" 2>/dev/null)" in
+          local wording=""
+          if [[ -f "$r/defaults.wording" ]]; then IFS= read -r wording < "$r/defaults.wording" || true; fi
+          case "$wording" in
             27-key) echo "Error: Could not find key '$key' in domain '$domain'." >&2 ;;
             27-domain) echo "Error: Domain '$domain' not found." >&2 ;;
             ""|26) echo "The domain/default pair of ($domain, $key) does not exist" >&2 ;;
@@ -7402,44 +8240,57 @@ private final class ScriptFixture {
         fi
         case "$cmd" in
           read)
-            v="$(lookup)" || absent
-            echo "$v"; exit 0 ;;
+            found_val=""
+            lookup || absent
+            printf '%s\\n' "$found_val"; exit 0 ;;
           write)
             failing && exit 1
             [[ "${4:-}" == -bool ]] || { echo "fake defaults: expected -bool" >&2; exit 2; }
             case "${5:-}" in true|TRUE|yes|YES|1) v=1 ;; false|FALSE|no|NO|0) v=0 ;; *) echo "fake defaults: bad bool" >&2; exit 2 ;; esac
-            drop; echo "$domain|$v" >> "$table"; exit 0 ;;
+            drop; printf '%s|%s\\n' "$domain" "$v" >> "$table"; exit 0 ;;
           delete)
             failing && exit 1
-            lookup >/dev/null || { echo "Domain ($domain) not found." >&2; exit 1; }
+            lookup || { echo "Domain ($domain) not found." >&2; exit 1; }
             drop; exit 0 ;;
           *) echo "fake defaults: unexpected command '$cmd'" >&2; exit 2 ;;
         esac
-        """)
+        """, in: bin)
         // pgrep: pgrep.mode holds one exit status per line, consumed in
         // order; the last line repeats. Default 1 (not running). An exit 0
         // prints the pids in pgrep.pids, as pgrep prints what it found: by
         // default the app's own (see insomniaProcesses).
         try writeFake("pgrep", """
-        printf 'pgrep %s\\n' "$*" >> "\(calls)"
-        f="\(r)/pgrep.mode"
+        r="${INSOMNIA_FX_ROOT:?}"
+        calls="$r/calls.log"
+        printf 'pgrep %s\\n' "$*" >> "$calls"
+        f="$r/pgrep.mode"
         [[ -f "$f" ]] || exit 1
-        first="$(head -n 1 "$f")"
-        if (( $(wc -l < "$f") > 1 )); then tail -n +2 "$f" > "$f.next" && mv "$f.next" "$f"; fi
+        first=""
+        rest=()
+        {
+          IFS= read -r first || true
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            rest+=("$line")
+          done
+        } < "$f"
+        if (( ${#rest[@]} > 0 )); then
+          printf '%s\\n' "${rest[@]}" > "$f"
+        fi
         \(hangHere("pgrep"))
         if [[ "$first" == hang ]]; then hang_here; fi
-        if [[ "${first:-1}" == 0 ]]; then cat "\(r)/pgrep.pids"; fi
+        if [[ "${first:-1}" == 0 && -f "$r/pgrep.pids" ]]; then
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            printf '%s\\n' "$line"
+          done < "$r/pgrep.pids"
+        fi
         exit "${first:-1}"
-        """)
-        // The app's own process, which pgrep finds by default. Ad hoc
-        // signed, as install.sh signs it, it does not meet Kong's client's
-        // requirement, so codesign exits 3 for it.
-        try insomniaProcesses([(appPid, 3)])
+        """, in: bin)
         for tool in ["pkill", "osascript"] {
             try writeFake(tool, """
-            printf '\(tool) %s\\n' "$*" >> "\(calls)"
+            calls="${INSOMNIA_FX_ROOT:?}/calls.log"
+            printf '\(tool) %s\\n' "$*" >> "$calls"
             exit 0
-            """)
+            """, in: bin)
         }
         // launchctl: bootout/bootstrap succeed and `print` reports "not
         // loaded" (113) by default. Whatever the mode, a path argument is
@@ -7473,25 +8324,30 @@ private final class ScriptFixture {
         //   "bootout-hangs": bootout never answers (see hangHere); print
         //     lists the job.
         try writeFake("launchctl", """
-        printf 'launchctl %s\\n' "$*" >> "\(calls)"
-        mode="$(cat "\(r)/launchctl.mode" 2>/dev/null || echo ok)"
+        r="${INSOMNIA_FX_ROOT:?}"
+        calls="$r/calls.log"
+        printf 'launchctl %s\\n' "$*" >> "$calls"
+        mode=ok
+        if [[ -f "$r/launchctl.mode" ]]; then mode=""; IFS= read -r mode < "$r/launchctl.mode" || true; fi
         if [[ "${1:-}" == bootstrap ]]; then
           [[ "${3:-}" == *.plist && -f "${3:-}" ]] || { echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; }
         elif [[ "${1:-}" == bootout && $# -ge 3 ]]; then
           [[ "${3:-}" == *.plist && -f "${3:-}" ]] || { echo "Boot-out failed: 5: Input/output error" >&2; exit 5; }
         elif [[ "${1:-}" == bootout ]]; then
-          [[ "${2:-}" == gui/\(uid)/com.insomnia.backstop ]] || { echo "Boot-out failed: 5: Input/output error" >&2; exit 5; }
+          [[ "${2:-}" == gui/\(Self.processUID)/com.insomnia.backstop ]] || { echo "Boot-out failed: 5: Input/output error" >&2; exit 5; }
         fi
         if [[ "${1:-}" == bootstrap ]]; then
-          if /usr/bin/lockf -k -s -t 0 "\(r)/home/.recovery.lock" /usr/bin/true 2>/dev/null; then
-            echo 'launchctl LOCK-FREE during bootstrap' >> "\(calls)"
+          if /usr/bin/lockf -k -s -t 0 "$r/home/.recovery.lock" /usr/bin/true 2>/dev/null; then
+            echo 'launchctl LOCK-FREE during bootstrap' >> "$calls"
           else
-            echo 'launchctl LOCK-HELD during bootstrap' >> "\(calls)"
+            echo 'launchctl LOCK-HELD during bootstrap' >> "$calls"
           fi
-          if [[ -f "\(app.path)/Contents/MacOS/Insomnia" ]]; then
-            echo "launchctl APP-BINARY=$(head -n 1 "\(app.path)/Contents/MacOS/Insomnia") during bootstrap" >> "\(calls)"
+          if [[ -f "$r/Applications/Insomnia.app/Contents/MacOS/Insomnia" ]]; then
+            first_line=""
+            IFS= read -r first_line < "$r/Applications/Insomnia.app/Contents/MacOS/Insomnia" || true
+            printf 'launchctl APP-BINARY=%s during bootstrap\\n' "$first_line" >> "$calls"
           else
-            echo 'launchctl APP-ABSENT during bootstrap' >> "\(calls)"
+            echo 'launchctl APP-ABSENT during bootstrap' >> "$calls"
           fi
         fi
         \(hangHere("launchctl"))
@@ -7499,11 +8355,14 @@ private final class ScriptFixture {
         if [[ "${1:-}:$mode" == bootout:bootout-hangs ]]; then hang_here; fi
         prints=0
         if [[ "${1:-}" == print ]]; then
-          prints=$(( $(cat "\(r)/print.count" 2>/dev/null || echo 0) + 1 )); echo "$prints" > "\(r)/print.count"
+          prev=0
+          if [[ -f "$r/print.count" ]]; then IFS= read -r prev < "$r/print.count" || true; fi
+          prints=$(( ${prev:-0} + 1 ))
+          printf '%s\\n' "$prints" > "$r/print.count"
         fi
         case "$mode" in
           loaded|loaded-bootstrap-fails-once|loaded-unload-fails-after-bootstrap|loaded-print-fails-once-after-bootstrap|loaded-print-fails-after-bootstrap|loaded-reload-fails-yet-listed)
-            unloaded="\(r)/launchctl.unloaded"; bootstrapped="\(r)/launchctl.bootstrapped"
+            unloaded="$r/launchctl.unloaded"; bootstrapped="$r/launchctl.bootstrapped"
             case "${1:-}" in
               bootout)
                 if [[ "$mode" == loaded-unload-fails-after-bootstrap && -e "$bootstrapped" ]]; then
@@ -7512,8 +8371,8 @@ private final class ScriptFixture {
                 : > "$unloaded"; exit 0 ;;
               bootstrap)
                 [[ -e "$unloaded" ]] || { echo "Bootstrap failed: 37: Operation already in progress" >&2; exit 37; }
-                if [[ "$mode" == loaded-bootstrap-fails-once || "$mode" == loaded-reload-fails-yet-listed ]] && [[ ! -e "\(r)/bootstrap.failed" ]]; then
-                  : > "\(r)/bootstrap.failed"; echo "Bootstrap failed: 5: Input/output error" >&2; exit 5
+                if [[ "$mode" == loaded-bootstrap-fails-once || "$mode" == loaded-reload-fails-yet-listed ]] && [[ ! -e "$r/bootstrap.failed" ]]; then
+                  : > "$r/bootstrap.failed"; echo "Bootstrap failed: 5: Input/output error" >&2; exit 5
                 fi
                 if [[ "$mode" == loaded-reload-fails-yet-listed ]]; then
                   rm -f "$unloaded"; echo "Bootstrap failed: 5: Input/output error" >&2; exit 5
@@ -7521,8 +8380,8 @@ private final class ScriptFixture {
                 rm -f "$unloaded"; : > "$bootstrapped"; exit 0 ;;
               print)
                 if [[ -e "$bootstrapped" ]] && { [[ "$mode" == loaded-print-fails-after-bootstrap ]] \
-                    || { [[ "$mode" == loaded-print-fails-once-after-bootstrap ]] && [[ ! -e "\(r)/print.failed" ]]; }; }; then
-                  : > "\(r)/print.failed"; echo "Could not print domain: 1: Operation not permitted" >&2; exit 1
+                    || { [[ "$mode" == loaded-print-fails-once-after-bootstrap ]] && [[ ! -e "$r/print.failed" ]]; }; }; then
+                  : > "$r/print.failed"; echo "Could not print domain: 1: Operation not permitted" >&2; exit 1
                 fi
                 if [[ -e "$unloaded" ]]; then exit 113; fi; exit 0 ;;
             esac ;;
@@ -7541,7 +8400,7 @@ private final class ScriptFixture {
           print:*) exit 0 ;;
           *) exit 1 ;;
         esac
-        """)
+        """, in: bin)
     }
 
     /// True when nobody holds the recovery lock right now.
@@ -7657,11 +8516,11 @@ private final class ScriptFixture {
     /// the call log if it inherited fd 9 (the recovery lock), records its
     /// pid in `<tool>.hung.pid`, ignores SIGTERM and sleeps 60 s, so only a
     /// SIGKILL ends it before then.
-    func hangHere(_ tool: String) -> String {
+    static func hangHere(_ tool: String) -> String {
         """
         hang_here() {
-          if { : >&9; } 2>/dev/null; then echo '\(tool) FD9-OPEN' >> "\(callsLog.path)"; fi
-          echo $$ > "\(root.path)/\(tool).hung.pid"
+          if { : >&9; } 2>/dev/null; then echo '\(tool) FD9-OPEN' >> "$calls"; fi
+          echo $$ > "$r/\(tool).hung.pid"
           trap '' TERM
           exec /bin/sleep 60
         }
@@ -7683,21 +8542,20 @@ private final class ScriptFixture {
     /// A command substitution would also log one signal twice. Bash 3.2
     /// starts it with the shell's pending traps and trap commands, so a
     /// SIGTERM that lands just before the fork runs the trap in both.
-    func sudoHangHere() -> String {
+    static func sudoHangHere() -> String {
         """
         hang_on_term() {
-          calls_log="\(callsLog.path)"
-          if { : >&9; } 2>/dev/null; then echo 'sudo FD9-OPEN' >> "$calls_log"; fi
+          if { : >&9; } 2>/dev/null; then echo 'sudo FD9-OPEN' >> "$calls"; fi
           if [[ "$1" == stop ]]; then
-            trap 'echo "sudo SIGTERM" >> "$calls_log"; exit 143' TERM
+            trap 'echo "sudo SIGTERM" >> "$calls"; exit 143' TERM
           else
-            trap 'echo "sudo SIGTERM" >> "$calls_log"' TERM
+            trap 'echo "sudo SIGTERM" >> "$calls"' TERM
           fi
           deadline=$(( SECONDS + 60 ))
-          echo $$ > "\(root.path)/sudo.hung.pid"
-          while [[ ! -e "\(root.path)/release" && -d "\(root.path)" && $SECONDS -lt $deadline ]]; do /bin/sleep 0.1; done
-          if [[ -e "\(root.path)/release" ]]; then echo released > "\(root.path)/command.ended"
-          elif [[ -d "\(root.path)" ]]; then echo watchdog > "\(root.path)/command.ended"; fi
+          echo $$ > "$r/sudo.hung.pid"
+          while [[ ! -e "$r/release" && -d "$r" && $SECONDS -lt $deadline ]]; do /bin/sleep 0.1; done
+          if [[ -e "$r/release" ]]; then echo released > "$r/command.ended"
+          elif [[ -d "$r" ]]; then echo watchdog > "$r/command.ended"; fi
           exit 0
         }
         """
@@ -7706,10 +8564,10 @@ private final class ScriptFixture {
     /// Shell function for a fake: `lock_held` succeeds while someone holds
     /// the recovery lock. It asks lockf for the lock without waiting and
     /// without creating the file, the way lockIsFree does from the test.
-    func lockHeldHere() -> String {
+    static func lockHeldHere() -> String {
         """
         lock_held() {
-          [[ -e "\(lock.path)" ]] && ! /usr/bin/lockf -k -s -t 0 "\(lock.path)" /usr/bin/true 2>/dev/null
+          [[ -e "$r/home/.recovery.lock" ]] && ! /usr/bin/lockf -k -s -t 0 "$r/home/.recovery.lock" /usr/bin/true 2>/dev/null
         }
         """
     }
@@ -7827,11 +8685,13 @@ private final class ScriptFixture {
 
     /// Environment for the child: no inheritance, so neither the real HOME
     /// nor a TempHome's INSOMNIA_HOME can leak in. HOME is deliberately
-    /// unset (see the class comment).
+    /// unset (see the class comment). INSOMNIA_FX_ROOT points the shared
+    /// read-only fake tools at this fixture's private state directory.
     private var childEnvironment: [String: String] {
         [
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
             "INSOMNIA_HOME": home.path,
+            "INSOMNIA_FX_ROOT": root.path,
         ]
     }
 
@@ -8470,20 +9330,37 @@ final class AppEncodedJournalScriptTests: XCTestCase {
         [("name", "Device-A", escapedName), ("uid", escapedUID, "Headset A"), ("plain", "Device-A", "Headset A")]
     }
 
+    private struct ScriptOutcome: Sendable {
+        let label: String
+        let status: Int32
+        let stdout: String
+        let stderr: String
+        let calls: [String]
+        let fakePmset: String
+        let bootUUID: String
+        let log: String
+        let sessionExists: Bool
+        let appExists: Bool
+        let plistExists: Bool
+        let sudoersExists: Bool
+        let stateData: Data
+    }
+
     /// Sleep, Low Power Mode and the frozen process are undone, the session
     /// goes, and the saved output stays in the journal as the app wrote it.
-    private func checkUndone(_ f: ScriptFixture, before: Data, _ label: String) throws {
-        XCTAssertTrue(f.calls().contains("sudo -n \(f.fakePmset) -a disablesleep 0"), "\(label): \(f.calls())")
-        XCTAssertTrue(f.calls().contains("sudo -n \(f.fakePmset) -b lowpowermode 0"), "\(label): \(f.calls())")
-        XCTAssertTrue(f.calls().contains { $0.hasPrefix("Insomnia --resume-frozen") && $0.contains("4242 1789388423 17") }, "\(label): \(f.calls())")
-        XCTAssertFalse(f.log().contains("malformed"), "\(label): \(f.log())")
+    private func checkUndone(_ o: ScriptOutcome, before: Data) throws {
+        XCTAssertFalse(o.calls.contains("codesign BAD-REQUIREMENT"), "\(o.label): \(o.calls)")
+        XCTAssertTrue(o.calls.contains("sudo -n \(o.fakePmset) -a disablesleep 0"), "\(o.label): \(o.calls)")
+        XCTAssertTrue(o.calls.contains("sudo -n \(o.fakePmset) -b lowpowermode 0"), "\(o.label): \(o.calls)")
+        XCTAssertTrue(o.calls.contains { $0.hasPrefix("Insomnia --resume-frozen") && $0.contains("4242 1789388423 17") }, "\(o.label): \(o.calls)")
+        XCTAssertFalse(o.log.contains("malformed"), "\(o.label): \(o.log)")
         let wrote = try Store.makeDecoder().decode(RuntimeState.self, from: before)
-        let after = try Store.makeDecoder().decode(RuntimeState.self, from: Data(contentsOf: f.state))
-        XCTAssertFalse(after.sleepDisabledByUs, label)
-        XCTAssertFalse(after.lowPowerSetByUs, label)
-        XCTAssertEqual(after.frozenProcesses, [], label)
-        XCTAssertEqual(after.savedAudioOutputs, wrote.savedAudioOutputs, label)
-        XCTAssertEqual(after.keptDisplayUnderLowPowerBoot, wrote.keptDisplayUnderLowPower == nil ? nil : f.bootUUID, label)
+        let after = try Store.makeDecoder().decode(RuntimeState.self, from: o.stateData)
+        XCTAssertFalse(after.sleepDisabledByUs, o.label)
+        XCTAssertFalse(after.lowPowerSetByUs, o.label)
+        XCTAssertEqual(after.frozenProcesses, [], o.label)
+        XCTAssertEqual(after.savedAudioOutputs, wrote.savedAudioOutputs, o.label)
+        XCTAssertEqual(after.keptDisplayUnderLowPowerBoot, wrote.keptDisplayUnderLowPower == nil ? nil : o.bootUUID, o.label)
     }
 
     /// The agent on an expired session: the same outcome for each name or
@@ -8491,38 +9368,66 @@ final class AppEncodedJournalScriptTests: XCTestCase {
     /// the current entry form and the legacy one. The app then restores
     /// the device from the journal the agent published.
     func testAnEscapedNameOrUIDDoesNotStopTheAgentAndTheAppRestoresIt() async throws {
+        struct Case: Sendable {
+            let label: String
+            let uid: String
+            let name: String
+            let before: Data
+        }
+        // Build journals sequentially on @MainActor (Harness uses TempHome/setenv).
+        var cases: [Case] = []
         for v in Self.variants() {
             for record in [false, true] {
                 for legacy in [false, true] {
                     let label = "\(v.label) record \(record) legacy \(legacy)"
-                    let f = try ScriptFixture()
-                    defer { f.destroy() }
-                    let before = try await appJournal(uid: v.uid, name: v.name, record: record, legacy: legacy, boot: f.bootUUID)
+                    let before = try await appJournal(uid: v.uid, name: v.name, record: record, legacy: legacy, boot: ScriptFixture.defaultBootUUID)
                     if v.label != "plain" {
                         XCTAssertTrue(String(decoding: before, as: UTF8.self).contains("\(backslash)\(backslash)u0041"), label)
                     }
-                    try before.write(to: f.state)
-                    try f.writeSession(endsAt: Date(timeIntervalSinceNow: -60))
-
-                    let r = try f.run(f.backstop)
-
-                    XCTAssertEqual(r.status, 0, "\(label): \(r.stderr) \(f.log())")
-                    XCTAssertFalse(f.exists(f.session), label)
-                    try checkUndone(f, before: before, label)
-
-                    let h = Harness()
-                    defer { h.home.destroy() }
-                    h.audio.connect(v.uid, name: v.name, volume: 0.6, muted: true)
-                    h.clamshell.closed = false
-                    try Data(contentsOf: f.state).write(to: h.home.paths.stateFile)
-                    let m = h.makeManager(bootSession: f.bootUUID)
-                    await m.reconcile()
-
-                    XCTAssertEqual(h.audio.device(v.uid)?.muted, false, label)
-                    XCTAssertEqual(h.audio.device(v.uid)?.volume, 0.6, label)
-                    XCTAssertEqual(try h.store.loadState()?.savedAudioOutputs, [], label)
+                    cases.append(Case(label: label, uid: v.uid, name: v.name, before: before))
                 }
             }
+        }
+        // Run only isolated ScriptFixture subprocesses concurrently.
+        let outcomes = try await runConcurrentlyAsync(cases) { c -> ScriptOutcome in
+            let f = try ScriptFixture()
+            defer { f.destroy() }
+            try c.before.write(to: f.state)
+            try f.writeSession(endsAt: Date(timeIntervalSinceNow: -60))
+            let r = try f.run(f.backstop)
+            return ScriptOutcome(
+                label: c.label,
+                status: r.status,
+                stdout: r.stdout,
+                stderr: r.stderr,
+                calls: f.calls(),
+                fakePmset: f.fakePmset,
+                bootUUID: f.bootUUID,
+                log: f.log(),
+                sessionExists: f.exists(f.session),
+                appExists: f.exists(f.app),
+                plistExists: f.exists(f.plist),
+                sudoersExists: f.exists(f.sudoers),
+                stateData: try Data(contentsOf: f.state)
+            )
+        }
+        // Verify outcomes and run Harness reconcile sequentially on @MainActor.
+        for (c, o) in zip(cases, outcomes) {
+            XCTAssertEqual(o.status, 0, "\(c.label): \(o.stderr) \(o.log)")
+            XCTAssertFalse(o.sessionExists, c.label)
+            try checkUndone(o, before: c.before)
+
+            let h = Harness()
+            defer { h.home.destroy() }
+            h.audio.connect(c.uid, name: c.name, volume: 0.6, muted: true)
+            h.clamshell.closed = false
+            try o.stateData.write(to: h.home.paths.stateFile)
+            let m = h.makeManager(bootSession: o.bootUUID)
+            await m.reconcile()
+
+            XCTAssertEqual(h.audio.device(c.uid)?.muted, false, c.label)
+            XCTAssertEqual(h.audio.device(c.uid)?.volume, 0.6, c.label)
+            XCTAssertEqual(try h.store.loadState()?.savedAudioOutputs, [], c.label)
         }
     }
 
@@ -8532,30 +9437,56 @@ final class AppEncodedJournalScriptTests: XCTestCase {
     /// stops the removal with the app, the agent and the sudoers rule in
     /// place.
     func testAnEscapedNameOrUIDDoesNotStopTheUndoOfAnUninstall() async throws {
+        struct Case: Sendable {
+            let label: String
+            let before: Data
+            let purge: Bool
+        }
+        // Build journals sequentially on @MainActor (Harness uses TempHome/setenv).
+        var cases: [Case] = []
         for v in Self.variants() {
             for record in [false, true] {
                 for legacy in [false, true] {
+                    let before = try await appJournal(uid: v.uid, name: v.name, record: record, legacy: legacy, boot: ScriptFixture.defaultBootUUID)
                     for purge in [false, true] {
                         let label = "\(v.label) record \(record) legacy \(legacy) purge \(purge)"
-                        let f = try ScriptFixture()
-                        defer { f.destroy() }
-                        let before = try await appJournal(uid: v.uid, name: v.name, record: record, legacy: legacy, boot: f.bootUUID)
-                        try f.installMachinery()
-                        try before.write(to: f.state)
-                        try f.writeSession(endsAt: Date(timeIntervalSinceNow: -60))
-
-                        let r = try f.run(f.uninstall, purge ? ["--purge"] : [])
-
-                        XCTAssertNotEqual(r.status, 0, label)
-                        XCTAssertTrue(f.exists(f.app), label)
-                        XCTAssertTrue(f.exists(f.plist), label)
-                        XCTAssertTrue(f.exists(f.sudoers), label)
-                        XCTAssertFalse(r.stderr.contains("malformed"), "\(label): \(r.stderr)")
-                        XCTAssertTrue(r.stderr.contains("audio") || r.stdout.contains("audio"), "\(label): \(r.stdout) \(r.stderr)")
-                        try checkUndone(f, before: before, label)
+                        cases.append(Case(label: label, before: before, purge: purge))
                     }
                 }
             }
+        }
+        // Run only isolated ScriptFixture subprocesses concurrently.
+        let outcomes = try await runConcurrentlyAsync(cases) { c -> ScriptOutcome in
+            let f = try ScriptFixture()
+            defer { f.destroy() }
+            try f.installMachinery()
+            try c.before.write(to: f.state)
+            try f.writeSession(endsAt: Date(timeIntervalSinceNow: -60))
+            let r = try f.run(f.uninstall, c.purge ? ["--purge"] : [])
+            return ScriptOutcome(
+                label: c.label,
+                status: r.status,
+                stdout: r.stdout,
+                stderr: r.stderr,
+                calls: f.calls(),
+                fakePmset: f.fakePmset,
+                bootUUID: f.bootUUID,
+                log: f.log(),
+                sessionExists: f.exists(f.session),
+                appExists: f.exists(f.app),
+                plistExists: f.exists(f.plist),
+                sudoersExists: f.exists(f.sudoers),
+                stateData: try Data(contentsOf: f.state)
+            )
+        }
+        for (c, o) in zip(cases, outcomes) {
+            XCTAssertNotEqual(o.status, 0, c.label)
+            XCTAssertTrue(o.appExists, c.label)
+            XCTAssertTrue(o.plistExists, c.label)
+            XCTAssertTrue(o.sudoersExists, c.label)
+            XCTAssertFalse(o.stderr.contains("malformed"), "\(c.label): \(o.stderr)")
+            XCTAssertTrue(o.stderr.contains("audio") || o.stdout.contains("audio"), "\(c.label): \(o.stdout) \(o.stderr)")
+            try checkUndone(o, before: c.before)
         }
     }
 
@@ -8566,6 +9497,17 @@ final class AppEncodedJournalScriptTests: XCTestCase {
     func testWhatTheAppReadsAroundTheRecordsDoesNotStopTheAgent() throws {
         let b = backslash
         let base = #"{"sleepDisabledByUs":true,"lowPowerSetByUs":false,"frozenProcesses":[],"dockerFrozen":false"#
+        struct Case: Sendable { let label: String; let json: String }
+        struct Outcome: Sendable {
+            let label: String
+            let status: Int32
+            let stderr: String
+            let log: String
+            let calls: [String]
+            let fakePmset: String
+            let sleepDisabledByUs: Bool?
+            let sessionExists: Bool
+        }
         let tails: [(label: String, tail: String)] = [
             ("an escaped backslash in a value", #","unrelated":"Device \#(b)\#(b)u0041"}"#),
             ("an escape in a value", #","unrelated":"Device \#(b)u0041"}"#),
@@ -8578,20 +9520,32 @@ final class AppEncodedJournalScriptTests: XCTestCase {
             ("an integer", #","keptDisplayReadLit":1}"#),
             ("null", #","keptDisplayReadLit":null}"#),
         ]
-        for (label, tail) in tails {
-            let json = base + tail
-            XCTAssertNoThrow(try Store.makeDecoder().decode(RuntimeState.self, from: Data(json.utf8)), label)
+        let cases = tails.map { Case(label: $0.label, json: base + $0.tail) }
+        for c in cases {
+            XCTAssertNoThrow(try Store.makeDecoder().decode(RuntimeState.self, from: Data(c.json.utf8)), c.label)
+        }
+        let outcomes = try runConcurrently(cases) { c -> Outcome in
             let f = try ScriptFixture()
             defer { f.destroy() }
-            try f.writeState(json)
+            try f.writeState(c.json)
             try f.writeSession(endsAt: Date(timeIntervalSinceNow: -60))
-
             let r = try f.run(f.backstop)
-
-            XCTAssertEqual(r.status, 0, "\(label): \(r.stderr) \(f.log())")
-            XCTAssertTrue(f.calls().contains("sudo -n \(f.fakePmset) -a disablesleep 0"), label)
-            XCTAssertEqual(try f.stateJSON()["sleepDisabledByUs"] as? Bool, false, label)
-            XCTAssertFalse(f.exists(f.session), label)
+            return Outcome(
+                label: c.label,
+                status: r.status,
+                stderr: r.stderr,
+                log: f.log(),
+                calls: f.calls(),
+                fakePmset: f.fakePmset,
+                sleepDisabledByUs: try f.stateJSON()["sleepDisabledByUs"] as? Bool,
+                sessionExists: f.exists(f.session)
+            )
+        }
+        for o in outcomes {
+            XCTAssertEqual(o.status, 0, "\(o.label): \(o.stderr) \(o.log)")
+            XCTAssertTrue(o.calls.contains("sudo -n \(o.fakePmset) -a disablesleep 0"), o.label)
+            XCTAssertEqual(o.sleepDisabledByUs, false, o.label)
+            XCTAssertFalse(o.sessionExists, o.label)
         }
     }
 }
