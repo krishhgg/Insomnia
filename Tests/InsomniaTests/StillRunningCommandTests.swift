@@ -462,6 +462,61 @@ final class StillRunningCommandTests: XCTestCase {
         XCTAssertNil(m.session)
     }
 
+    /// The deadline passes while `disablesleep 1` is on its way to being left
+    /// running. The timer's end is owed then, with the sleep of a closed lid.
+    /// A Quit queued meanwhile owns the end instead, and owes no sleep.
+    func testExpiryBesideTheLiveDisableOwesTheTimerEndUnlessQuitIsQueued() async throws {
+        for (recovering, quitting) in [(false, false), (false, true), (true, false), (true, true)] {
+            let h = Harness(now: Date(timeIntervalSince1970: 2_000_000_000))
+            defer { h.home.destroy() }
+            if recovering {
+                try h.store.saveSession(Session(startedAt: h.clock.now, endsAt: h.clock.now.addingTimeInterval(60)))
+            }
+            h.clamshell.closed = true
+            let gate = AsyncGate()
+            h.guardFake.sleepGate = gate
+            h.guardFake.stillRunning = ["disablesleep 1"]
+            let m = h.makeManager()
+
+            let resume = Task {
+                if recovering {
+                    await m.reconcile()
+                } else {
+                    let started = await m.tryStart(duration: 60)
+                    XCTAssertFalse(started)
+                }
+            }
+            await gate.waitUntilStarted()
+            let quit = quitting ? await runUntilSuspended { await m.end(reason: .quit) } : nil
+            h.clock.advance(60)
+            await gate.open()
+            await resume.value
+            if let outcome = await quit?.value {
+                XCTAssertEqual(outcome, .privilegedCommandRunning(pid: 4242))
+            }
+
+            let label = "recovering=\(recovering) quitting=\(quitting)"
+            XCTAssertNil(m.session, label)
+            XCTAssertEqual(m.pendingEnd, quitting ? .quit : .timer, label)
+            XCTAssertFalse(m.quitRequested, label)
+            XCTAssertEqual(h.guardFake.calls, ["disablesleep 1"], label)
+            XCTAssertEqual(try h.store.loadState()?.sleepDisabledByUs, true, label)
+            XCTAssertTrue(h.lidSleep.requests.isEmpty, "\(label): sleep asked beside the live pmset")
+
+            h.guardFake.stillRunning = []
+            h.guardFake.exitStuckCommands()
+            let owed = quitting ? 0 : 1
+            await waitUntil("\(label): the owed end never finished") {
+                m.pendingEnd == nil && h.lidSleep.requests.count >= owed
+            }
+            XCTAssertEqual(h.guardFake.calls, ["disablesleep 1", "disablesleep 0"], label)
+            XCTAssertFalse(h.guardFake.sleepDisabled, label)
+            XCTAssertNil(try h.store.loadSession(), label)
+            XCTAssertEqual(try h.store.loadState(), .clean, label)
+            XCTAssertEqual(h.lidSleep.requests.count, owed, label)
+        }
+    }
+
     /// A live `lowpowermode 1` is not rolled back with a `lowpowermode 0`
     /// beside it. Ownership stays journaled, the session stays active, and
     /// the lock is held for the command alone. Once it exits nothing is
