@@ -77,22 +77,23 @@ final class ReconcileTests: XCTestCase {
         XCTAssertEqual(h.guardFake.calls, ["disablesleep 1"])
     }
 
-    private func quitDuringReconcile(at gate: AsyncGate) async throws -> EndOutcome {
+    private func quitDuringReconcile(at gate: AsyncGate, reason: EndReason = .quit, elapsed: TimeInterval = 0, fails: Bool = true) async throws -> EndOutcome {
         let now = h.clock.now
         try h.store.saveSession(Session(startedAt: now, endsAt: now.addingTimeInterval(60)))
         h.clamshell.closed = true
         let m = h.makeManager()
         let reconcile = Task { await m.reconcile() }
         await gate.waitUntilStarted()
-        let quit = await runUntilSuspended { await m.end(reason: .quit) }
+        let quit = await runUntilSuspended { await m.end(reason: reason) }
+        h.clock.advance(elapsed)
         await gate.open()
         await reconcile.value
         let outcome = await quit.value
 
-        XCTAssertEqual(m.lastEndReason, .quit)
+        XCTAssertEqual(m.lastEndReason, reason)
         XCTAssertNil(m.session)
         XCTAssertNil(try h.store.loadSession())
-        XCTAssertNotNil(m.lastError)
+        XCTAssertEqual(m.lastError != nil, fails)
         XCTAssertTrue(h.lidSleep.requests.isEmpty)
         return outcome
     }
@@ -114,7 +115,9 @@ final class ReconcileTests: XCTestCase {
         XCTAssertEqual(h.notifier.posts.map(\.body), ["Insomnia quit. Sleep is back to normal."])
     }
 
-    func testQuitDuringFailedJournalWriteLeavesSleepAlone() async throws {
+    /// Recovery stops for the Quit before it claims sleep, so a journal that
+    /// refuses writes is no error here.
+    func testQuitDuringResumeWithAReadOnlyJournalLeavesSleepAlone() async throws {
         try h.store.saveState(.clean)
         let path = h.home.paths.stateFile.path
         try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: path)
@@ -122,7 +125,7 @@ final class ReconcileTests: XCTestCase {
         let gate = AsyncGate()
         h.backstop.armGate = gate
 
-        let outcome = try await quitDuringReconcile(at: gate)
+        let outcome = try await quitDuringReconcile(at: gate, fails: false)
 
         XCTAssertEqual(outcome, .restored)
         XCTAssertTrue(h.guardFake.calls.isEmpty)
@@ -157,6 +160,99 @@ final class ReconcileTests: XCTestCase {
         XCTAssertEqual(try h.store.loadState()?.sleepDisabledByUs, true)
         XCTAssertEqual(h.notifier.posts.map(\.title), [SessionManager.incompleteTitle])
         XCTAssertTrue(try XCTUnwrap(h.notifier.posts.first).body.contains("could not restore sleep"))
+    }
+
+    /// The deadline passes with Quit already queued. The timer's end must not
+    /// run ahead of it, post a second notification or ask a closed lid's
+    /// sleep, whether the resume failed or went through.
+    func testQuitDuringResumeStillOwnsTheEndAfterTheDeadlinePasses() async throws {
+        for (armFails, sleepFails, reason) in [(true, false, EndReason.quit), (false, true, .quit), (false, false, .quit), (true, false, .user)] {
+            h.home.destroy()
+            h = Harness(now: Date(timeIntervalSince1970: 2_000_000_000))
+            let gate = AsyncGate()
+            if armFails {
+                h.backstop.armGate = gate
+                h.backstop.failArm = true
+            } else {
+                h.guardFake.sleepGate = gate
+                if sleepFails { h.guardFake.throwAfterEffect = ["disablesleep 1"] }
+            }
+
+            let outcome = try await quitDuringReconcile(at: gate, reason: reason, elapsed: 60, fails: armFails || sleepFails)
+
+            XCTAssertEqual(outcome, .restored)
+            XCTAssertEqual(h.guardFake.calls, armFails ? [] : ["disablesleep 1", "disablesleep 0"])
+            XCTAssertFalse(h.guardFake.sleepDisabled)
+            XCTAssertEqual(try h.store.loadState() ?? .clean, .clean)
+            XCTAssertEqual(h.notifier.posts.count, 1)
+            if reason == .quit { XCTAssertEqual(h.notifier.posts.first?.body, "Insomnia quit. Sleep is back to normal.") }
+        }
+    }
+
+    /// Quit or End arrives while the agent is being armed, and arming works.
+    /// The resume stops there. It must not run `disablesleep 1` for a session
+    /// about to end, since a Quit then waits for that command as well.
+    func testAnEndDuringAHealthyResumeNeverDisablesSleep() async throws {
+        for (reason, claimed) in [(EndReason.quit, false), (.quit, true), (.user, false), (.user, true)] {
+            h.home.destroy()
+            h = Harness()
+            if claimed {
+                var state = RuntimeState()
+                state.sleepDisabledByUs = true
+                try h.store.saveState(state)
+                h.guardFake.sleepDisabled = true
+            }
+            let gate = AsyncGate()
+            h.backstop.armGate = gate
+
+            let outcome = try await quitDuringReconcile(at: gate, reason: reason, fails: false)
+
+            XCTAssertEqual(outcome, .restored)
+            XCTAssertEqual(h.guardFake.calls, claimed ? ["disablesleep 0"] : [])
+            XCTAssertFalse(h.guardFake.sleepDisabled)
+            XCTAssertEqual(try h.store.loadState() ?? .clean, .clean)
+            XCTAssertEqual(h.notifier.posts.count, 1)
+        }
+    }
+
+    /// The resume leaves the cleanup to a queued Quit, and another process
+    /// holds the recovery lock when that Quit's turn comes. Its retry must
+    /// still end the session and restore sleep.
+    func testAQueuedQuitRefusedByABusyLockCleansUpOnItsRetry() async throws {
+        var state = RuntimeState()
+        state.sleepDisabledByUs = true
+        try h.store.saveState(state)
+        try h.store.saveSession(Session(startedAt: h.clock.now, endsAt: h.clock.now.addingTimeInterval(60)))
+        h.guardFake.sleepDisabled = true
+        let gate = AsyncGate()
+        h.backstop.armGate = gate
+        h.backstop.failArm = true
+        let waits = HeldLockWaits()
+        let m = h.makeManager(acquireRecoveryLock: { try await waits.acquire($0, timeout: $1) }, retryDelay: 0.05)
+
+        let reconcile = Task { await m.reconcile() }
+        await gate.waitUntilStarted()
+        let busy = AsyncGate()
+        waits.holdNext(until: busy, then: .giveUp)
+        let quit = await runUntilSuspended { await m.end(reason: .quit) }
+        await gate.open()
+        await reconcile.value
+        XCTAssertEqual(h.guardFake.calls, [])
+        await busy.open()
+        let outcome = await quit.value
+        XCTAssertEqual(outcome, .locked)
+        XCTAssertEqual(waits.holdsLeft, 0)
+
+        let deadline = Date().addingTimeInterval(5)
+        while m.session != nil || m.pendingEnd != nil, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(m.session)
+        XCTAssertNil(m.pendingEnd)
+        XCTAssertEqual(h.guardFake.calls, ["disablesleep 0"])
+        XCTAssertFalse(h.guardFake.sleepDisabled)
+        XCTAssertNil(try h.store.loadSession())
+        XCTAssertEqual(try h.store.loadState(), .clean)
     }
 
     // (c) no session, no journal entry, but pmset reports SleepDisabled:

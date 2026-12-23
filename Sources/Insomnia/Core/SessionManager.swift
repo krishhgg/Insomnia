@@ -3165,12 +3165,15 @@ final class SessionManager {
             // Fall through to the expired-session restore before claiming
             // sleep. Only a claim already in the journal can be undone.
             if s.isExpired(at: clock()) { break resume }
+            // The end queued behind reconcile owns the restore. Disabling
+            // sleep first would make a Quit wait for that command too.
+            if endsRunning > 0 { return }
             if !state.sleepDisabledByUs {
                 do {
                     try journal { $0.sleepDisabledByUs = true }
                 } catch {
                     fail("could not journal sleep guard: \(error.localizedDescription); ending session")
-                    await endAfterFailedResume()
+                    _ = await performEnd(reason: .recoveryUnavailable)
                     return
                 }
             }
