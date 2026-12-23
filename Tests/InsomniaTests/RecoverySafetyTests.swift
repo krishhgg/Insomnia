@@ -667,11 +667,88 @@ final class RecoverySafetyTests: XCTestCase {
 
     // MARK: Quit
 
+    func testIdleQuitLeavesTheForeignSleepWarningAlone() async throws {
+        try h.store.saveState(.clean)
+        h.guardFake.sleepDisabled = true
+        let m = h.makeManager()
+        await m.reconcile()
+        XCTAssertEqual(h.notifier.posts.map(\.title), [SessionManager.foreignSleepTitle])
+
+        let outcome = await m.end(reason: .quit)
+
+        XCTAssertTrue(m.letsQuitGo(after: outcome))
+        XCTAssertEqual(h.guardFake.calls, ["pmset -g"])
+        XCTAssertTrue(h.guardFake.sleepDisabled)
+        XCTAssertNil(try h.store.loadSession())
+        XCTAssertEqual(try h.store.loadState(), .clean)
+        XCTAssertEqual(h.notifier.posts.map(\.title), [SessionManager.foreignSleepTitle])
+    }
+
+    func testIdleQuitWithoutAWarningIsSilent() async throws {
+        let m = h.makeManager()
+        await m.reconcile()
+        let outcome = await m.end(reason: .quit)
+
+        XCTAssertTrue(m.letsQuitGo(after: outcome))
+        XCTAssertEqual(h.guardFake.calls, ["pmset -g"])
+        XCTAssertTrue(h.notifier.posts.isEmpty, "\(h.notifier.posts)")
+    }
+
+    func testQuitAfterExpiryDoesNotAnnounceASecondRestore() async throws {
+        try seedExpiredSession()
+        var state = RuntimeState()
+        state.sleepDisabledByUs = true
+        try h.store.saveState(state)
+        h.guardFake.sleepDisabled = true
+        let m = h.makeManager()
+        await m.reconcile()
+        XCTAssertEqual(h.notifier.posts.count, 1)
+        XCTAssertTrue(try XCTUnwrap(h.notifier.posts.first).body.contains("Time is up"))
+
+        await m.end(reason: .quit)
+
+        XCTAssertEqual(h.notifier.posts.count, 1)
+        XCTAssertEqual(h.guardFake.calls, ["disablesleep 0", "pmset -g"])
+        XCTAssertFalse(h.guardFake.sleepDisabled)
+    }
+
+    func testQuitReportsAJournalRestoreWithoutASession() async throws {
+        let m = h.makeManager()
+        var state = RuntimeState()
+        state.sleepDisabledByUs = true
+        try h.store.saveState(state)
+        h.guardFake.sleepDisabled = true
+
+        let outcome = await m.end(reason: .quit)
+
+        XCTAssertEqual(outcome, .restored)
+        XCTAssertEqual(h.guardFake.calls, ["disablesleep 0"])
+        XCTAssertEqual(h.guardFake.unlockedPrivilegedCalls, [])
+        XCTAssertFalse(h.guardFake.sleepDisabled)
+        XCTAssertEqual(try h.store.loadState(), .clean)
+        XCTAssertEqual(h.notifier.posts.map(\.title), ["Session restored"])
+    }
+
+    func testQuitReportsEndingASessionFoundOnlyOnDisk() async throws {
+        let m = h.makeManager()
+        let now = h.clock.now
+        try h.store.saveSession(Session(startedAt: now, endsAt: now.addingTimeInterval(60)))
+
+        let outcome = await m.end(reason: .quit)
+
+        XCTAssertEqual(outcome, .restored)
+        XCTAssertNil(try h.store.loadSession())
+        XCTAssertEqual(h.guardFake.calls, [])
+        XCTAssertEqual(h.notifier.posts.count, 1)
+    }
+
     func testQuitBlocksNewStarts() async throws {
         let m = h.makeManager()
         await m.start(duration: 3600)
         let outcome = await m.end(reason: .quit)
         XCTAssertEqual(outcome, .restored)
+        XCTAssertEqual(h.notifier.posts.map(\.title), ["Session ended"])
+        XCTAssertEqual(h.notifier.posts.first?.body, "Insomnia quit. Sleep is back to normal.")
         await m.start(duration: 3600)
         XCTAssertNil(m.session)
         XCTAssertNil(try h.store.loadSession())
