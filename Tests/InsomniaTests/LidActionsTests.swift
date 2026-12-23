@@ -37,7 +37,7 @@ final class LidActionsTests: XCTestCase {
         mute: Bool = true,
         sampler: BrightnessSampler? = nil,
         reassertDelay: Duration = .seconds(3600),
-        lockTimeout: TimeInterval = 0.3,
+        lockTimeout: TimeInterval = 0.02,
         retryDelay: TimeInterval = 60
     ) async -> (SessionManager, LidActions) {
         let m = h.makeManager(lockTimeout: lockTimeout, retryDelay: retryDelay, reassertDelay: reassertDelay)
@@ -278,16 +278,12 @@ final class LidActionsTests: XCTestCase {
         await actions.onOpen()
         XCTAssertEqual(h.display.sets.prefix(2), [0, 0.75])
         XCTAssertNil(try h.store.loadState()?.savedDisplayBrightness)
-        for _ in 0..<300 where h.display.sets.count < 3 {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        _ = await waitUntil(timeout: 3) { self.h.display.sets.count >= 3 }
         XCTAssertEqual(h.display.sets, [0, 0.75, 0.75], "the open's restore and its re-assert, under the mode")
 
         await driver.run(battery: .percent(35), isCharging: true, thermal: .nominal, lidClosed: false)
         XCTAssertFalse(h.guardFake.lowPowerOn)
-        for _ in 0..<300 where h.display.sets.count < 5 {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        _ = await waitUntil(timeout: 3) { self.h.display.sets.count >= 5 }
         XCTAssertEqual(h.display.sets, [0, 0.75, 0.75, 0.75, 0.75], "written again after the mode, and re-asserted")
         XCTAssertEqual(modeAtWrite.value, [true, true, true, false, false])
         XCTAssertNil(try h.store.loadState()?.savedDisplayBrightness, "not a journaled action")
@@ -330,9 +326,7 @@ final class LidActionsTests: XCTestCase {
         XCTAssertEqual(try h.store.loadState(), RuntimeState.clean)
         XCTAssertNil(m.lastError)
 
-        for _ in 0..<300 where h.display.sets.count < 4 || h.keyboard.sets.count < 3 {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        _ = await waitUntil(timeout: 3) { self.h.display.sets.count >= 4 && self.h.keyboard.sets.count >= 3 }
         XCTAssertEqual(h.display.sets, [0, 0.75, 0.75, 0.75], "re-asserted after the end")
         XCTAssertEqual(h.keyboard.sets, [0, 0.5, 0.5], "the open's keyboard second write is kept")
     }
@@ -357,9 +351,7 @@ final class LidActionsTests: XCTestCase {
         XCTAssertFalse(h.guardFake.lowPowerOn)
         XCTAssertEqual(h.display.sets, [0, 0.75, 0.75])
 
-        for _ in 0..<300 where h.display.sets.count < 4 || h.keyboard.sets.count < 3 {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        _ = await waitUntil(timeout: 3) { self.h.display.sets.count >= 4 && self.h.keyboard.sets.count >= 3 }
         XCTAssertEqual(h.display.sets, [0, 0.75, 0.75, 0.75])
         XCTAssertEqual(h.keyboard.sets, [0, 0.5, 0.5])
         XCTAssertNil(try h.store.loadState()?.displayRestoredUnderLowPower)
@@ -396,9 +388,7 @@ final class LidActionsTests: XCTestCase {
 
         // The open's pending second write is taken out with it; the
         // keyboard's still lands.
-        for _ in 0..<300 where h.keyboard.sets.count < 3 {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        _ = await waitUntil(timeout: 3) { self.h.keyboard.sets.count >= 3 }
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(h.display.sets, [0, 0.75], "the display's re-assert was dropped with it")
         XCTAssertEqual(h.keyboard.sets, [0, 0.5, 0.5])
@@ -620,9 +610,7 @@ final class LidActionsTests: XCTestCase {
 
         await actions.onOpen()
 
-        for _ in 0..<300 where h.display.sets.count < 3 || h.keyboard.sets.count < 3 {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        _ = await waitUntil(timeout: 3) { self.h.display.sets.count >= 3 && self.h.keyboard.sets.count >= 3 }
         XCTAssertEqual(h.display.sets, [0, 0.7, 0.7])
         XCTAssertEqual(h.keyboard.sets, [0, 0.5, 0.5])
         let s = try XCTUnwrap(try h.store.loadState())
@@ -664,9 +652,7 @@ final class LidActionsTests: XCTestCase {
 
         await actions.onOpen()
 
-        for _ in 0..<300 where h.keyboard.sets.count < 3 {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        _ = await waitUntil(timeout: 3) { self.h.keyboard.sets.count >= 3 }
         XCTAssertEqual(h.keyboard.sets, [0, 0.5, 0.5])
         XCTAssertEqual(h.display.sets, [0], "a display whose restore threw must not be written again")
         XCTAssertEqual(try h.store.loadState()?.savedDisplayBrightness, 0.7)
@@ -1197,7 +1183,7 @@ final class LidActionsTests: XCTestCase {
     /// A session whose lid closed on the USB headset, which was then
     /// unplugged: the speakers are the default output, the headset is
     /// muted and owed its volume.
-    private func closeOnTheHeadsetAndUnplugIt(lockTimeout: TimeInterval = 0.3, retryDelay: TimeInterval = 60) async -> (SessionManager, LidActions) {
+    private func closeOnTheHeadsetAndUnplugIt(lockTimeout: TimeInterval = 0.02, retryDelay: TimeInterval = 60) async -> (SessionManager, LidActions) {
         let (m, actions) = await make(lockTimeout: lockTimeout, retryDelay: retryDelay)
         h.audio.connect("usb-headset", name: "USB Headset", volume: 0.3)
         await m.start(duration: 3600)
@@ -1462,9 +1448,7 @@ final class LidActionsTests: XCTestCase {
         XCTAssertTrue(h.audio.muted)
 
         h.audio.throwOnApply = false
-        for _ in 0..<500 where h.audio.applied.isEmpty {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        _ = await waitUntil(timeout: 5) { !self.h.audio.applied.isEmpty }
         XCTAssertEqual(h.audio.applied.map { $0.deviceUID }, [FakeAudioControl.speakers])
         XCTAssertEqual(h.audio.volume, 0.6)
         XCTAssertFalse(h.audio.muted)
@@ -1476,7 +1460,7 @@ final class LidActionsTests: XCTestCase {
     /// restore is retried in process, and refused again while the lock is
     /// still held. Once the lock is free, the headset gets its volume back.
     func testAReconnectRefusedByABusyLockIsRetriedOnceTheLockIsFree() async throws {
-        let (m, _) = await closeOnTheHeadsetAndUnplugIt(lockTimeout: 0.05, retryDelay: 0.2)
+        let (m, _) = await closeOnTheHeadsetAndUnplugIt(lockTimeout: 0.015, retryDelay: 0.03)
         await m.end(reason: .user)
         XCTAssertEqual(m.outputsWaitingForRestore.map(\.withoutSaveID), [Self.headsetSaved])
         h.audio.connect("usb-headset", name: "USB Headset", volume: 0.3, muted: true)
@@ -1485,24 +1469,18 @@ final class LidActionsTests: XCTestCase {
         await m.outputDevicesChanged()
         XCTAssertEqual(h.audio.applied.count, 0)
         XCTAssertTrue(m.lastError?.hasPrefix("output device change skipped, nothing changed") == true, m.lastError ?? "nil")
-        for _ in 0..<500 where !logText().contains("audio retry skipped") {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        _ = await waitUntil(timeout: 5) { self.logText().contains("audio retry skipped") }
         XCTAssertTrue(logText().contains("audio retry skipped"), "the retry ran while the lock was held")
         XCTAssertEqual(h.audio.applied.count, 0)
         XCTAssertEqual(h.audio.device("usb-headset")?.muted, true)
         XCTAssertEqual(try h.store.loadState()?.savedAudioOutputs.map(\.withoutSaveID), [Self.headsetSaved])
 
         held.release()
-        for _ in 0..<500 where h.audio.applied.isEmpty {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        _ = await waitUntil(timeout: 5) { !self.h.audio.applied.isEmpty }
         XCTAssertEqual(h.audio.applied.map { $0.deviceUID }, ["usb-headset"])
         XCTAssertEqual(h.audio.device("usb-headset")?.volume, 0.3)
         XCTAssertEqual(h.audio.device("usb-headset")?.muted, false)
-        for _ in 0..<500 where !m.outputsWaitingForRestore.isEmpty {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        _ = await waitUntil(timeout: 5) { m.outputsWaitingForRestore.isEmpty }
         XCTAssertEqual(try h.store.loadState(), RuntimeState.clean)
         XCTAssertNil(m.lastError, "the warning of the refused restore goes once the retry restores it")
     }
@@ -1512,7 +1490,7 @@ final class LidActionsTests: XCTestCase {
     /// restored, only the audio's warning would go, and it is no longer
     /// the line shown: the start's warning stays.
     func testAnAudioRestoreLeavesANewerFailureInTheMenu() async throws {
-        let (m, _) = await closeOnTheHeadsetAndUnplugIt(lockTimeout: 0.05)
+        let (m, _) = await closeOnTheHeadsetAndUnplugIt(lockTimeout: 0.015)
         await m.end(reason: .user)
         h.audio.connect("usb-headset", name: "USB Headset", volume: 0.3, muted: true)
         let held = try XCTUnwrap(try RecoveryLock(url: h.home.paths.recoveryLock).tryAcquire())
@@ -1534,20 +1512,18 @@ final class LidActionsTests: XCTestCase {
     /// so a lock that stays busy does not keep it going. The entry stays,
     /// and the next device change starts over and restores the headset.
     func testTheAudioRetryStopsAfterItsLimitAndADeviceChangeStartsOver() async throws {
-        let (m, _) = await closeOnTheHeadsetAndUnplugIt(lockTimeout: 0.02, retryDelay: 0.02)
+        let (m, _) = await closeOnTheHeadsetAndUnplugIt(lockTimeout: 0.01, retryDelay: 0.01)
         await m.end(reason: .user)
         h.audio.connect("usb-headset", name: "USB Headset", volume: 0.3, muted: true)
         let held = try XCTUnwrap(try RecoveryLock(url: h.home.paths.recoveryLock).tryAcquire())
 
         await m.outputDevicesChanged()
         let gaveUp = "still not checked or restored after \(SessionManager.audioRetryLimit) retries"
-        for _ in 0..<1000 where !logText().contains(gaveUp) {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        _ = await waitUntil(timeout: 10) { self.logText().contains(gaveUp) }
         XCTAssertTrue(logText().contains(gaveUp), logText())
         XCTAssertEqual(logText().components(separatedBy: "audio retry skipped").count - 1, SessionManager.audioRetryLimit)
         held.release()
-        try await Task.sleep(for: .milliseconds(200))
+        try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(h.audio.applied.count, 0, "nothing retries once the limit is reached")
         XCTAssertEqual(try h.store.loadState()?.savedAudioOutputs.map(\.withoutSaveID), [Self.headsetSaved])
 
@@ -1731,7 +1707,7 @@ final class LidActionsTests: XCTestCase {
     /// the menu and is retried; the retry finds nothing and takes the line
     /// down.
     func testADeviceChangeWithNothingSavedChangesNothing() async throws {
-        let m = h.makeManager(lockTimeout: 0.05, retryDelay: 0.05)
+        let m = h.makeManager(lockTimeout: 0.015, retryDelay: 0.015)
         await m.reconcile()
         h.audio.connect("usb-headset", name: "USB Headset", volume: 0.3, muted: true)
 
@@ -1744,9 +1720,7 @@ final class LidActionsTests: XCTestCase {
         await m.outputDevicesChanged()
         XCTAssertTrue(m.lastError?.hasPrefix("output device change skipped, nothing changed") == true, m.lastError ?? "nil")
         held.release()
-        for _ in 0..<500 where m.lastError != nil {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        _ = await waitUntil(timeout: 5) { m.lastError == nil }
 
         XCTAssertNil(m.lastError)
         XCTAssertEqual(h.audio.applied.count, 0)
@@ -2134,10 +2108,7 @@ final class LidActionsTests: XCTestCase {
     /// one after the other and test nothing; a fixed number of yields does
     /// not guarantee the end task has run.
     private func waitUntilEndIsRequested(_ m: SessionManager, after ticket: Int, file: StaticString = #filePath, line: UInt = #line) async throws {
-        let deadline = Date().addingTimeInterval(5)
-        while m.endTicket == ticket, Date() < deadline {
-            try await Task.sleep(for: .milliseconds(5))
-        }
+        _ = await waitUntil(timeout: 5) { m.endTicket != ticket }
         XCTAssertEqual(m.endTicket, ticket + 1, "the end was not requested while the second probe was held", file: file, line: line)
     }
 
@@ -2201,10 +2172,7 @@ final class LidActionsTests: XCTestCase {
         XCTAssertTrue(m.countdownTimerArmed, "a session started with the lid open has no countdown timer")
         let before = m.countdownText
         h.clock.advance(7)
-        let deadline = Date().addingTimeInterval(5)
-        while m.countdownText == before, Date() < deadline {
-            try await Task.sleep(for: .milliseconds(50))
-        }
+        _ = await waitUntil(timeout: 5) { m.countdownText != before }
         XCTAssertNotEqual(m.countdownText, before, "the countdown did not tick")
     }
 
@@ -2213,11 +2181,7 @@ final class LidActionsTests: XCTestCase {
     private func finishes(_ task: Task<Void, Never>, within seconds: Double) async -> Bool {
         let done = Locked(false)
         Task { await task.value; done.value = true }
-        let deadline = Date().addingTimeInterval(seconds)
-        while !done.value, Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        return done.value
+        return await waitUntil(timeout: seconds) { done.value }
     }
 
     /// The lid opens while the second probe runs (a slow `docker ps`).

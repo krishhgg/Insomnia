@@ -96,12 +96,7 @@ final class OneClickStartTests: XCTestCase {
 
     @MainActor
     private func waitUntil(_ timeout: TimeInterval = 2, _ condition: @MainActor () -> Bool) async -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if condition() { return true }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        return condition()
+        await InsomniaTests.waitUntil(timeout: timeout, condition)
     }
 
     // MARK: Lengths no session can hold
@@ -135,8 +130,9 @@ final class OneClickStartTests: XCTestCase {
         rig.click()
         XCTAssertEqual(rig.model.phase, .entering(.start), file: file, line: line)
         XCTAssertNil(rig.model.pendingCountdown, file: file, line: line)
-        // Time for a request that was made after all to reach the manager.
-        _ = await waitUntil(0.5) { rig.h.backstop.arms > 0 }
+        // Give any queued request time to reach the manager.
+        let started = await waitUntil(0.5) { rig.manager.isActive || !rig.h.guardFake.calls.isEmpty }
+        XCTAssertFalse(started, file: file, line: line)
         XCTAssertFalse(rig.manager.isActive, file: file, line: line)
         XCTAssertEqual(rig.h.backstop.arms, 0, file: file, line: line)
         XCTAssertTrue(rig.h.guardFake.calls.isEmpty, file: file, line: line)

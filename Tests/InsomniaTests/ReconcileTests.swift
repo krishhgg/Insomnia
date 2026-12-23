@@ -395,7 +395,7 @@ final class ReconcileTests: XCTestCase {
         // Bypass clamping by writing a near-expired session and reconciling.
         // session.json keeps whole seconds, so a fractional deadline would
         // come back up to a second earlier than written.
-        let endsAt = Date(timeIntervalSince1970: (Date().timeIntervalSince1970 + 2).rounded(.up))
+        let endsAt = Date(timeIntervalSince1970: (Date().timeIntervalSince1970 + 1.5).rounded(.down))
         try real.store.saveSession(Session(startedAt: Date(), endsAt: endsAt))
         await m.reconcile()
         XCTAssertTrue(m.isActive)
@@ -404,8 +404,8 @@ final class ReconcileTests: XCTestCase {
         // Wait for the end to finish, not for it to start: `isActive` goes
         // false at the top of the end, before `disablesleep 0` and the
         // journal write. The notification is the end's last step.
-        for _ in 0..<1000 where !real.notifier.posts.contains(where: { $0.title == "Session ended" }) {
-            try await Task.sleep(for: .milliseconds(10))
+        _ = await waitUntil(timeout: 10) {
+            real.notifier.posts.contains(where: { $0.title == "Session ended" })
         }
         // When the restore was called, not when this loop noticed it: a poll
         // that resumes late would hide an end that came early.
@@ -880,7 +880,7 @@ final class ReconcileTests: XCTestCase {
         ]
         try h.store.saveState(st)
         h.audio.connect("usb-headset", name: "USB Headset", volume: 0.3, muted: true)
-        let m = h.makeManager(retryDelay: 0.05)
+        let m = h.makeManager(retryDelay: 0.015)
 
         await m.reconcile()
 
@@ -890,9 +890,7 @@ final class ReconcileTests: XCTestCase {
         XCTAssertEqual(fileType(h.home.paths.sessionFile), S_IFDIR)
 
         try FileManager.default.removeItem(at: taken)
-        for _ in 0..<500 where m.pendingEnd != nil {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        _ = await waitUntil(timeout: 5) { m.pendingEnd == nil }
 
         XCTAssertNil(m.pendingEnd)
         XCTAssertFalse(exists(h.home.paths.sessionFile))

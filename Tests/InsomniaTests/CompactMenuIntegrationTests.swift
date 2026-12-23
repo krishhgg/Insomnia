@@ -54,9 +54,7 @@ final class CompactMenuIntegrationTests: XCTestCase {
         XCTAssertEqual(manager.outputsWaitingForRestore, [headset, display])
 
         controller.performMenuAction(action.kind)
-        for _ in 0..<200 where manager.outputsWaitingForRestore.contains(headset) {
-            try await Task.sleep(for: .milliseconds(5))
-        }
+        _ = await waitUntil(timeout: 2) { !manager.outputsWaitingForRestore.contains(headset) }
 
         XCTAssertEqual(manager.outputsWaitingForRestore, [display])
         XCTAssertEqual(try h.store.loadState()?.savedAudioOutputs, [display], "The other output's saved volume must remain in the journal")
@@ -85,9 +83,7 @@ final class CompactMenuIntegrationTests: XCTestCase {
 
         h.guardFake.sleepDisabled = false
         controller.refreshMenuStatus()
-        for _ in 0..<200 where manager.foreignSleepWarning != nil {
-            try await Task.sleep(for: .milliseconds(5))
-        }
+        _ = await waitUntil(timeout: 2) { manager.foreignSleepWarning == nil }
 
         XCTAssertNil(manager.foreignSleepWarning)
         let after = controller.menuItems()

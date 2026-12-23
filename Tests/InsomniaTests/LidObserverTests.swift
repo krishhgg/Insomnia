@@ -9,7 +9,7 @@ import XCTest
 /// the same interval has fired (`pastTheDebounce`).
 @MainActor
 final class LidObserverTests: XCTestCase {
-    private let debounce: TimeInterval = 0.05
+    private let debounce: TimeInterval = 0.015
     private var reading: LidReading? = .open
     private var events: [String] = []
     /// How many times the observer has read the lid.
@@ -34,12 +34,9 @@ final class LidObserverTests: XCTestCase {
     }
 
     /// Polls until `condition` holds, for at most 5 s.
-    private func waitUntil(_ what: String, _ condition: () -> Bool) async {
-        let deadline = Date().addingTimeInterval(5)
-        while !condition(), Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        XCTAssertTrue(condition(), what)
+    private func waitUntil(_ what: String, _ condition: @MainActor () -> Bool) async {
+        let ok = await InsomniaTests.waitUntil(timeout: 5, condition)
+        XCTAssertTrue(ok, what)
     }
 
     /// Returns once a timer of the observer's interval, scheduled now, has

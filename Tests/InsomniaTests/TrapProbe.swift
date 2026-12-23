@@ -106,17 +106,53 @@ enum TrapProbe {
 
     /// The child's exit, awaited with a time limit.
     private final class Ended: @unchecked Sendable {
+        private final class TimeoutWaiter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<Bool, Never>?
+            private var timer: Task<Void, Never>?
+
+            init(_ continuation: CheckedContinuation<Bool, Never>) {
+                self.continuation = continuation
+            }
+
+            func attach(_ timer: Task<Void, Never>) {
+                let alreadyResolved = lock.withLock { () -> Bool in
+                    if continuation == nil { return true }
+                    self.timer = timer
+                    return false
+                }
+                if alreadyResolved { timer.cancel() }
+            }
+
+            func resume(with value: Bool) {
+                let (cont, task) = lock.withLock { () -> (CheckedContinuation<Bool, Never>?, Task<Void, Never>?) in
+                    let c = continuation
+                    let t = timer
+                    continuation = nil
+                    timer = nil
+                    return (c, t)
+                }
+                task?.cancel()
+                cont?.resume(returning: value)
+            }
+        }
+
         private let lock = NSLock()
         private var done = false
         private var waiters: [CheckedContinuation<Void, Never>] = []
+        private var timeoutWaiters: [TimeoutWaiter] = []
 
         func signal() {
-            let resume = lock.withLock {
+            let (resume, timed) = lock.withLock { () -> ([CheckedContinuation<Void, Never>], [TimeoutWaiter]) in
                 done = true
-                defer { waiters.removeAll() }
-                return waiters
+                defer {
+                    waiters.removeAll()
+                    timeoutWaiters.removeAll()
+                }
+                return (waiters, timeoutWaiters)
             }
             for waiter in resume { waiter.resume() }
+            for waiter in timed { waiter.resume(with: true) }
         }
 
         func wait() async {
@@ -132,12 +168,31 @@ enum TrapProbe {
 
         /// True if the child exited within `timeout`.
         func wait(timeout: TimeInterval) async -> Bool {
-            let deadline = Date().addingTimeInterval(timeout)
-            while Date() < deadline {
-                if lock.withLock({ done }) { return true }
-                try? await Task.sleep(for: .milliseconds(50))
+            await withCheckedContinuation { continuation in
+                let waiter = TimeoutWaiter(continuation)
+                let alreadyDone = lock.withLock {
+                    if done { return true }
+                    timeoutWaiters.append(waiter)
+                    return false
+                }
+                if alreadyDone {
+                    waiter.resume(with: true)
+                    return
+                }
+                let timer = Task.detached { [weak self] in
+                    try? await Task.sleep(for: .seconds(timeout))
+                    guard !Task.isCancelled else { return }
+                    waiter.resume(with: false)
+                    self?.remove(waiter)
+                }
+                waiter.attach(timer)
             }
-            return lock.withLock { done }
+        }
+
+        private func remove(_ waiter: TimeoutWaiter) {
+            lock.withLock {
+                timeoutWaiters.removeAll { $0 === waiter }
+            }
         }
     }
 }

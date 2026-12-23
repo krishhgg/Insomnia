@@ -26,9 +26,18 @@ final class HoldToEndEventTests: XCTestCase {
         var buttonDown = false
     }
 
+    private final class RecordingWindow: NSWindow {
+        var leftMouseUps = 0
+
+        override func sendEvent(_ event: NSEvent) {
+            if event.type == .leftMouseUp { leftMouseUps += 1 }
+            super.sendEvent(event)
+        }
+    }
+
     @MainActor
     private struct Rig {
-        let window: NSWindow
+        let window: RecordingWindow
         let host: StatusHostingView
         let hits: Hits
         let hardware: Hardware
@@ -67,11 +76,13 @@ final class HoldToEndEventTests: XCTestCase {
         host.pointerInWindow = { _ in NSPoint(x: hardware.pointerX, y: size.height / 2) }
         host.buttonIsDown = { hardware.buttonDown }
         // Off screen: the window only needs to exist to deliver events.
-        let window = NSWindow(contentRect: NSRect(x: -4000, y: -4000, width: size.width, height: size.height),
-                              styleMask: [.borderless], backing: .buffered, defer: false)
+        let window = RecordingWindow(contentRect: NSRect(x: -4000, y: -4000, width: size.width, height: size.height),
+                                     styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host
         window.orderFrontRegardless()
-        try? await Task.sleep(for: .seconds(0.5))
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+        await settleQueuedRequests()
         return Rig(window: window, host: host, hits: hits, hardware: hardware)
     }
 
@@ -97,8 +108,11 @@ final class HoldToEndEventTests: XCTestCase {
 
     @MainActor
     private func letGo(_ rig: Rig) async {
+        let before = rig.window.leftMouseUps
         rig.hardware.buttonDown = false
-        try? await Task.sleep(for: .seconds(0.15))
+        let released = await waitUntil(timeout: 1) { rig.window.leftMouseUps > before }
+        XCTAssertTrue(released, "held release never arrived")
+        await settleQueuedRequests()
     }
 
     @MainActor
@@ -114,10 +128,13 @@ final class HoldToEndEventTests: XCTestCase {
         defer { harness.home.destroy() }
         let rig = await makeRig(harness)
         defer { rig.window.orderOut(nil) }
+        let pressedAt = Date()
         pressDown(over: rig.cross, rig)
         try? await Task.sleep(for: .seconds(0.4))
         XCTAssertEqual(rig.hits.hold, 0, "the ring has not closed yet")
-        try? await Task.sleep(for: .seconds(0.5))
+        let remaining = max(0.05, 0.9 - Date().timeIntervalSince(pressedAt))
+        let ended = await waitUntil(timeout: remaining) { rig.hits.hold == 1 }
+        XCTAssertTrue(ended, "the session ends while the button is still down")
         XCTAssertEqual(rig.hits.hold, 1, "the session ends while the button is still down")
         await letGo(rig)
         XCTAssertEqual(rig.hits.summary, "icon=0 countdown=0 hold=1")
@@ -153,9 +170,9 @@ final class HoldToEndEventTests: XCTestCase {
         defer { harness.home.destroy() }
         let rig = await makeRig(harness)
         defer { rig.window.orderOut(nil) }
-        await press(over: rig.countdown, for: 0.1, rig)
+        await press(over: rig.countdown, for: 0.02, rig)
         XCTAssertEqual(rig.hits.summary, "icon=0 countdown=1 hold=0")
-        await press(over: rig.icon, for: 0.1, rig)
+        await press(over: rig.icon, for: 0.02, rig)
         XCTAssertEqual(rig.hits.summary, "icon=1 countdown=1 hold=0")
     }
 
@@ -171,10 +188,11 @@ final class HoldToEndEventTests: XCTestCase {
         rig.hardware.buttonDown = true
         rig.hardware.pointerX = rig.icon
         deliver(.leftMouseDown, rig, number: 1, at: NSPoint(x: rig.cross, y: y))
-        try? await Task.sleep(for: .seconds(0.9))
+        let ended = await waitUntil(timeout: 0.9) { rig.hits.hold == 1 }
+        XCTAssertTrue(ended, "the press stayed on the cross")
         rig.hardware.buttonDown = false
         deliver(.leftMouseUp, rig, number: 2, at: NSPoint(x: rig.cross, y: y))
-        try? await Task.sleep(for: .seconds(0.1))
+        await settleQueuedRequests()
         XCTAssertEqual(rig.hits.summary, "icon=0 countdown=0 hold=1", "the press stayed on the cross")
     }
 
@@ -190,7 +208,8 @@ final class HoldToEndEventTests: XCTestCase {
         rig.hardware.pointerX = rig.cross
         deliver(.leftMouseDown, rig, number: 1)
         deliver(.leftMouseUp, rig, number: 2)
-        try? await Task.sleep(for: .seconds(0.2))
+        let tapped = await waitUntil(timeout: 1) { rig.hits.countdown == 1 }
+        XCTAssertTrue(tapped, "the click stayed in the middle")
         XCTAssertEqual(rig.hits.summary, "icon=0 countdown=1 hold=0", "the click stayed in the middle")
     }
 
@@ -209,7 +228,8 @@ final class HoldToEndEventTests: XCTestCase {
 
         // A real hold: the button stays down past the deadline.
         pressDown(over: eye, rig)
-        try? await Task.sleep(for: .seconds(0.9))
+        let ended = await waitUntil(timeout: 0.9) { rig.hits.hold == 1 }
+        XCTAssertTrue(ended, "a hold ends the session")
         XCTAssertEqual(rig.hits.summary, "icon=0 countdown=0 hold=1", "a hold ends the session")
         await letGo(rig)
         XCTAssertEqual(rig.hits.summary, "icon=0 countdown=0 hold=1", "and its release adds no time")
@@ -225,11 +245,12 @@ final class HoldToEndEventTests: XCTestCase {
         // A click whose release does arrive adds time and ends nothing.
         deliver(.leftMouseDown, rig, number: 4)
         deliver(.leftMouseUp, rig, number: 5)
-        try? await Task.sleep(for: .seconds(0.2))
+        let tapped = await waitUntil(timeout: 1) { rig.hits.icon == 1 }
+        XCTAssertTrue(tapped)
         XCTAssertEqual(rig.hits.summary, "icon=1 countdown=0 hold=1")
     }
 
-    /// Press a bare hold-to-end button, let `midway` change the hardware 0.3 s
+    /// Press a bare hold-to-end button, let `midway` change the hardware 0.2 s
     /// in, and return how many times the ring ended the session. No release
     /// and no drag event is ever delivered: the ring's own timer is the only
     /// thing that can notice the change.
@@ -252,7 +273,9 @@ final class HoldToEndEventTests: XCTestCase {
         defer { window.orderOut(nil) }
         window.contentView = host
         window.orderFrontRegardless()
-        try? await Task.sleep(for: .seconds(0.3))
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+        await settleQueuedRequests()
         let centre = NSPoint(x: size.width / 2, y: size.height / 2)
         NSApp.sendEvent(NSEvent.mouseEvent(
             with: .leftMouseDown, location: centre, modifierFlags: [],

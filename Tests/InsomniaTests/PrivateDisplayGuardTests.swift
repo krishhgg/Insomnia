@@ -535,11 +535,8 @@ final class RefusedDarkeningTests: XCTestCase {
     }
 
     /// The re-read runs on its own task; polls for up to 3 s.
-    private func waitFor(_ condition: () throws -> Bool) async throws {
-        for _ in 0..<300 {
-            if try condition() { return }
-            try await Task.sleep(for: .milliseconds(10))
-        }
+    private func waitFor(_ condition: @MainActor () throws -> Bool) async throws {
+        _ = try await waitUntil(timeout: 3, condition)
     }
 
     /// The user set the keyboard to 0.6 by hand, and a build that can make
@@ -553,7 +550,7 @@ final class RefusedDarkeningTests: XCTestCase {
         h.display.brightness = 0.6
         h.keyboard.brightness = 0
         h.keyboard.suppressedOrDimmed = true
-        let m = h.makeManager(keptRecheckDelay: .milliseconds(50))
+        let m = h.makeManager(keptRecheckDelay: .milliseconds(10))
 
         await m.reconcile()
 
@@ -589,7 +586,7 @@ final class RefusedDarkeningTests: XCTestCase {
         h.clamshell.closed = false
         h.display.brightness = 0
         h.display.asleep = true
-        let m = h.makeManager(keptRecheckDelay: .milliseconds(50))
+        let m = h.makeManager(keptRecheckDelay: .milliseconds(10))
 
         await m.reconcile()
 
@@ -617,14 +614,14 @@ final class RefusedDarkeningTests: XCTestCase {
         h.display.brightness = 0.6
         h.keyboard.brightness = 0
         h.keyboard.suppressedOrDimmed = true
-        let m = h.makeManager(keptRecheckDelay: .milliseconds(50), keptRecheckSlowDelay: .milliseconds(20))
+        let m = h.makeManager(keptRecheckDelay: .milliseconds(10), keptRecheckSlowDelay: .milliseconds(10))
 
         await m.reconcile()
         h.clamshell.closed = true
         h.keyboard.suppressedOrDimmed = false
         let closed = "brightness re-check: the lid is not known to be open, so the kept value is not read"
         try await waitFor { self.logText().contains(closed) }
-        try await Task.sleep(for: .milliseconds(200))
+        try await Task.sleep(for: .milliseconds(60))
 
         XCTAssertEqual(h.keyboard.sets, [], "nothing is written under the lid")
         XCTAssertEqual(logText().components(separatedBy: closed).count - 1, 1, "logged once, not at every read: \(logText())")
@@ -651,12 +648,12 @@ final class RefusedDarkeningTests: XCTestCase {
         h.clamshell.closed = false
         h.display.brightness = 0
         h.keyboard.throwOnRead = true
-        let m = h.makeManager(keptRecheckDelay: .milliseconds(20), keptRecheckAttempts: 2, keptRecheckSlowDelay: .milliseconds(20))
+        let m = h.makeManager(keptRecheckDelay: .milliseconds(10), keptRecheckAttempts: 2, keptRecheckSlowDelay: .milliseconds(10))
 
         await m.reconcile()
         let last = "still so after 2 readings, so it is read again every"
         try await waitFor { self.logText().contains(last) }
-        try await Task.sleep(for: .milliseconds(100))
+        try await Task.sleep(for: .milliseconds(50))
 
         XCTAssertEqual(h.keyboard.sets, [])
         XCTAssertEqual(h.display.sets.first, 0.8)
@@ -690,7 +687,7 @@ final class RefusedDarkeningTests: XCTestCase {
         h.display.asleep = true
         h.keyboard.brightness = 0
         h.keyboard.suppressedOrDimmed = true
-        let m = h.makeManager(keptRecheckDelay: .milliseconds(50))
+        let m = h.makeManager(keptRecheckDelay: .milliseconds(10))
         m.config.muteOnLidClose = false
         m.config.freezeList = []
         m.config.freezeAllApps = false
@@ -752,7 +749,7 @@ final class RefusedDarkeningTests: XCTestCase {
         h.display.brightness = 0.6
         h.keyboard.brightness = 0
         h.keyboard.suppressedOrDimmed = true
-        let m = h.makeManager(keptRecheckDelay: .milliseconds(50))
+        let m = h.makeManager(keptRecheckDelay: .milliseconds(10))
         let sampler = BrightnessSampler(display: h.display, keyboard: h.keyboard, idleSeconds: { 600 })
         sampler.follow(m)
 
@@ -778,7 +775,7 @@ final class RefusedDarkeningTests: XCTestCase {
         h.display.brightness = 0.6
         h.keyboard.brightness = 0
         h.keyboard.suppressedOrDimmed = true
-        let m = h.makeManager(lockTimeout: 0.05, keptRecheckDelay: .milliseconds(50), keptRecheckSlowDelay: .milliseconds(20))
+        let m = h.makeManager(lockTimeout: 0.02, keptRecheckDelay: .milliseconds(10), keptRecheckSlowDelay: .milliseconds(10))
 
         await m.reconcile()
         let held = try XCTUnwrap(try RecoveryLock(url: h.home.paths.recoveryLock).tryAcquire())
@@ -807,7 +804,7 @@ final class RefusedDarkeningTests: XCTestCase {
         h.clamshell.closed = true
         h.display.brightness = 0.3
         h.keyboard.brightness = 0
-        let m = h.makeManager(keptRecheckDelay: .milliseconds(50), keptRecheckSlowDelay: .milliseconds(20))
+        let m = h.makeManager(keptRecheckDelay: .milliseconds(10), keptRecheckSlowDelay: .milliseconds(10))
 
         await m.reconcile()
 
@@ -844,7 +841,7 @@ final class RefusedDarkeningTests: XCTestCase {
         try h.store.saveState(st)
         h.clamshell.closed = nil
         h.keyboard.brightness = 0
-        let m = h.makeManager(keptRecheckDelay: .milliseconds(50), keptRecheckSlowDelay: .milliseconds(20))
+        let m = h.makeManager(keptRecheckDelay: .milliseconds(10), keptRecheckSlowDelay: .milliseconds(10))
 
         await m.reconcile()
 
@@ -869,7 +866,7 @@ final class RefusedDarkeningTests: XCTestCase {
         h.clamshell.closed = false
         h.display.brightness = 0.5
         h.keyboard.brightness = 0.6
-        let m = h.makeManager(keptRecheckDelay: .milliseconds(50), keptRecheckSlowDelay: .milliseconds(20))
+        let m = h.makeManager(keptRecheckDelay: .milliseconds(10), keptRecheckSlowDelay: .milliseconds(10))
         let file = h.home.paths.stateFile.path
         try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: file)
         defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: file) }
@@ -885,7 +882,7 @@ final class RefusedDarkeningTests: XCTestCase {
 
         h.display.brightness = 0
         h.keyboard.brightness = 0
-        try await Task.sleep(for: .milliseconds(200))
+        try await Task.sleep(for: .milliseconds(60))
 
         XCTAssertEqual(h.display.sets, [], "the 0 the user set is not overwritten")
         XCTAssertEqual(h.keyboard.sets, [], "the 0 the user set is not overwritten")
@@ -900,7 +897,7 @@ final class RefusedDarkeningTests: XCTestCase {
             let s = try self.h.store.loadState()
             return s?.savedDisplayBrightness == nil && s?.savedKeyboardBrightness == nil
         }
-        try await Task.sleep(for: .milliseconds(100))
+        try await Task.sleep(for: .milliseconds(40))
 
         XCTAssertEqual(h.display.sets, [])
         XCTAssertEqual(h.keyboard.sets, [])
@@ -1083,7 +1080,7 @@ final class RefusedDarkeningTests: XCTestCase {
         h.clamshell.closed = false
         h.keyboard.brightness = 0
         h.keyboard.throwOnSet = true
-        let m = h.makeManager(retryDelay: 0.1)
+        let m = h.makeManager(retryDelay: 0.02)
         let file = h.home.paths.stateFile.path
         try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: file)
         defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: file) }
@@ -1118,7 +1115,7 @@ final class RefusedDarkeningTests: XCTestCase {
         h.clamshell.closed = false
         h.display.brightness = 0
         h.display.asleep = true
-        let m = h.makeManager(keptRecheckDelay: .milliseconds(50))
+        let m = h.makeManager(keptRecheckDelay: .milliseconds(10))
 
         await m.reconcile()
         XCTAssertEqual(h.backstop.arms, 0)
@@ -1365,7 +1362,7 @@ final class RefusedDarkeningTests: XCTestCase {
         h.clamshell.closed = false
         h.display.brightness = 0
         h.keyboard.brightness = 0
-        let m = h.makeManager(reassertDelay: .milliseconds(100))
+        let m = h.makeManager(reassertDelay: .milliseconds(20))
         let file = h.home.paths.stateFile.path
         try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: file)
         defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: file) }
@@ -1468,7 +1465,7 @@ final class RefusedDarkeningTests: XCTestCase {
         try seedKeptDisplay()
         h.clamshell.closed = false
         h.display.brightness = 0.4
-        let m = h.makeManager(keptRecheckDelay: .milliseconds(20), keptRecheckSlowDelay: .milliseconds(20))
+        let m = h.makeManager(keptRecheckDelay: .milliseconds(10), keptRecheckAttempts: 10, keptRecheckSlowDelay: .milliseconds(10))
         let sampler = BrightnessSampler(display: h.display, keyboard: h.keyboard, idleSeconds: { 1 })
         sampler.follow(m)
         let actions = makeDarkening(m, sampler: sampler)
@@ -1477,7 +1474,8 @@ final class RefusedDarkeningTests: XCTestCase {
         XCTAssertTrue(on)
 
         await actions.onOpen()
-        try await Task.sleep(for: .milliseconds(100))
+        let readsAfterOpen = h.display.reads
+        try await waitFor { self.h.display.reads >= readsAfterOpen + 2 }
 
         XCTAssertEqual(h.display.sets, [])
         let waiting = try XCTUnwrap(try h.store.loadState())
@@ -1490,7 +1488,8 @@ final class RefusedDarkeningTests: XCTestCase {
         XCTAssertTrue(off)
         try await waitFor { self.logText().contains("reads 0.4 after our low power mode was or may have been on in this run") }
         h.display.brightness = 0.6
-        try await waitFor { self.logText().contains("reads 0.6 after our low power mode was or may have been on in this run") }
+        let readsBeforeSix = h.display.reads
+        try await waitFor { self.h.display.reads >= readsBeforeSix + 3 }
 
         let after = try XCTUnwrap(try h.store.loadState())
         XCTAssertFalse(after.lowPowerSetByUs)
@@ -1564,7 +1563,7 @@ final class RefusedDarkeningTests: XCTestCase {
         try seedKeptDisplay()
         h.clamshell.closed = false
         h.display.brightness = 0.4
-        let m = h.makeManager(keptRecheckDelay: .milliseconds(20), keptRecheckSlowDelay: .milliseconds(20))
+        let m = h.makeManager(keptRecheckDelay: .milliseconds(10), keptRecheckAttempts: 5, keptRecheckSlowDelay: .milliseconds(10))
         let actions = makeDarkening(m, sampler: nil)
         await m.start(duration: 3600)
         let on = await m.setLowPower(true)
@@ -1830,7 +1829,7 @@ final class RefusedDarkeningTests: XCTestCase {
         XCTAssertNil(relaunchedSampler.last?.display)
         XCTAssertTrue(logText().contains("display brightness 0.8, kept after a refused restore, reads 0 after our low power mode was or may have been on over it since the Mac last started, which rescales it until some time after it goes off, after a reading above 0 showed its darkening undone; that 0 may be a level set since, so the kept value is not written"), logText())
 
-        let restarted = h.makeManager(keptRecheckDelay: .milliseconds(20), keptRecheckAttempts: 3, keptRecheckSlowDelay: .milliseconds(20), bootSession: "a later boot")
+        let restarted = h.makeManager(keptRecheckDelay: .milliseconds(10), keptRecheckAttempts: 3, keptRecheckSlowDelay: .milliseconds(10), bootSession: "a later boot")
         let sampler = follow(restarted)
         let laterActions = makeDarkening(restarted, sampler: sampler)
         let readsBefore = h.display.reads
@@ -1910,7 +1909,7 @@ final class RefusedDarkeningTests: XCTestCase {
         _ = await m.end(reason: .user)
         XCTAssertEqual(h.display.sets, [])
 
-        let restarted = h.makeManager(keptRecheckDelay: .milliseconds(20), keptRecheckAttempts: 3, keptRecheckSlowDelay: .milliseconds(20), bootSession: "a later boot")
+        let restarted = h.makeManager(keptRecheckDelay: .milliseconds(10), keptRecheckAttempts: 3, keptRecheckSlowDelay: .milliseconds(10), bootSession: "a later boot")
         let sampler = follow(restarted)
         await restarted.reconcile()
         try await waitFor { self.logText().contains("\(self.zeroWaits); still so after 3 readings") }
@@ -2052,7 +2051,7 @@ final class RefusedDarkeningTests: XCTestCase {
     func testAZeroUnderTheClosingLidLeavesAKeptValueReadAboveZeroUndecided() async throws {
         try await journalAReadingAboveZeroInAnEarlierBoot()
         h.display.brightness = 0.5
-        let m = h.makeManager(keptRecheckDelay: .milliseconds(100), bootSession: "a later boot")
+        let m = h.makeManager(keptRecheckDelay: .milliseconds(10), bootSession: "a later boot")
         let sampler = follow(m)
         let actions = makeDarkening(m, sampler: sampler)
         await m.start(duration: 3600)
@@ -2099,7 +2098,7 @@ final class RefusedDarkeningTests: XCTestCase {
     func testAZeroSetByHandBeforeTheCloseWaitsForAReadingAboveZero() async throws {
         try await journalAReadingAboveZeroInAnEarlierBoot()
         h.display.brightness = 0
-        let m = h.makeManager(keptRecheckDelay: .milliseconds(20), keptRecheckAttempts: 3, keptRecheckSlowDelay: .milliseconds(20), bootSession: "a later boot")
+        let m = h.makeManager(keptRecheckDelay: .milliseconds(10), keptRecheckAttempts: 3, keptRecheckSlowDelay: .milliseconds(10), bootSession: "a later boot")
         let sampler = follow(m)
         let actions = makeDarkening(m, sampler: sampler)
         await m.start(duration: 3600)
@@ -2220,7 +2219,7 @@ final class RefusedDarkeningTests: XCTestCase {
         try await journalAReadingAboveZeroInAnEarlierBoot()
         h.clamshell.closed = true
         h.display.brightness = 0
-        let m = h.makeManager(keptRecheckDelay: .milliseconds(50), keptRecheckAttempts: 1, keptRecheckSlowDelay: .milliseconds(20), bootSession: "a later boot")
+        let m = h.makeManager(keptRecheckDelay: .milliseconds(10), keptRecheckAttempts: 1, keptRecheckSlowDelay: .milliseconds(10), bootSession: "a later boot")
         let sampler = follow(m)
         await m.reconcile()
         try await waitFor { self.logText().contains("brightness re-check: the lid is not known to be open") }
@@ -2273,7 +2272,7 @@ final class RefusedDarkeningTests: XCTestCase {
         XCTAssertNotNil(try h.store.loadSession())
 
         h.clamshell.closed = false
-        let relaunched = h.makeManager(keptRecheckDelay: .milliseconds(100), bootSession: "a later boot")
+        let relaunched = h.makeManager(keptRecheckDelay: .milliseconds(10), bootSession: "a later boot")
         let sampler = follow(relaunched)
         await relaunched.reconcile()
 
@@ -2315,7 +2314,7 @@ final class RefusedDarkeningTests: XCTestCase {
         XCTAssertEqual(try h.store.loadState()?.savedDisplayBrightness, 0.8)
         XCTAssertTrue(logText().contains(zeroWaits), logText())
 
-        let relaunched = h.makeManager(keptRecheckDelay: .milliseconds(20), keptRecheckAttempts: 3, keptRecheckSlowDelay: .milliseconds(20), bootSession: "a later boot")
+        let relaunched = h.makeManager(keptRecheckDelay: .milliseconds(10), keptRecheckAttempts: 3, keptRecheckSlowDelay: .milliseconds(10), bootSession: "a later boot")
         let sampler = follow(relaunched)
         let readsBefore = h.display.reads
         await relaunched.reconcile()
@@ -2776,7 +2775,7 @@ final class RefusedDarkeningTests: XCTestCase {
         try seedKeptDisplay()
         h.clamshell.closed = false
         h.display.brightness = 0.3
-        let m = h.makeManager(keptRecheckDelay: .milliseconds(20), keptRecheckSlowDelay: .milliseconds(20))
+        let m = h.makeManager(keptRecheckDelay: .milliseconds(10), keptRecheckAttempts: 3, keptRecheckSlowDelay: .milliseconds(10))
         let sampler = BrightnessSampler(display: h.display, keyboard: h.keyboard, idleSeconds: { 1 })
         sampler.follow(m)
         await m.start(duration: 3600)
@@ -3160,11 +3159,8 @@ final class OwedKeptClearQuitTests: XCTestCase {
     }
 
     /// Polls for up to 3 s.
-    private func waitFor(_ condition: () throws -> Bool) async throws {
-        for _ in 0..<300 {
-            if try condition() { return }
-            try await Task.sleep(for: .milliseconds(10))
-        }
+    private func waitFor(_ condition: @MainActor () throws -> Bool) async throws {
+        _ = try await waitUntil(timeout: 3, condition)
     }
 
     private func seedKept(keyboard: Bool = false) throws {
@@ -3372,7 +3368,7 @@ final class OwedKeptClearQuitTests: XCTestCase {
         try seedKept()
         h.clamshell.closed = false
         h.display.brightness = 0
-        let m = h.makeManager(retryDelay: 0.1)
+        let m = h.makeManager(retryDelay: 0.02)
         try setJournalImmutable(true)
         await m.reconcile()
         h.display.brightness = 0

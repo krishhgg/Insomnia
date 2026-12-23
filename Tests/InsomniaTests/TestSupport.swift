@@ -992,7 +992,7 @@ struct Harness {
     /// `confirmDelay` is 0 so a closed lid's owed sleep is asked at once,
     /// without the display check's confirmation.
     func makeManager(
-        lockTimeout: TimeInterval = 0.3,
+        lockTimeout: TimeInterval = 0.02,
         acquireRecoveryLock: (@Sendable (RecoveryLock, TimeInterval) async throws -> RecoveryLockHandle)? = nil,
         retryDelay: TimeInterval = 60,
         confirmDelay: TimeInterval = 0,
@@ -1029,7 +1029,7 @@ struct Harness {
             clock: customClock ?? { c.now },
             processLookup: { table.lookup($0) },
             recoveryLockTimeout: lockTimeout,
-            acquireRecoveryLock: acquireRecoveryLock ?? { try await $0.acquire(timeout: $1) },
+            acquireRecoveryLock: acquireRecoveryLock ?? { try await $0.acquire(timeout: $1, pollEvery: .milliseconds(5)) },
             recoveryRetryDelay: retryDelay,
             closedLidSleepConfirmDelay: confirmDelay,
             displayNotifications: displayCenter,
@@ -1076,6 +1076,26 @@ private final class MainActorFlag {
 @MainActor
 func settleQueuedRequests() async {
     for _ in 0..<5 { await Task.yield() }
+}
+
+/// Polls `condition` on the main actor, yielding 5 turns before falling back
+/// to 2 ms sleeps until `timeout` elapses. Returns whether `condition` held.
+@MainActor
+func waitUntil(
+    timeout: TimeInterval = 2,
+    _ condition: @MainActor () throws -> Bool
+) async rethrows -> Bool {
+    if try condition() { return true }
+    for _ in 0..<5 {
+        await Task.yield()
+        if try condition() { return true }
+    }
+    let deadline = ContinuousClock.now + .seconds(timeout)
+    while ContinuousClock.now < deadline {
+        try? await Task.sleep(for: .milliseconds(2))
+        if try condition() { return true }
+    }
+    return try condition()
 }
 
 /// A keychain whose `set`, or `delete`, blocks its thread until

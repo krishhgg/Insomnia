@@ -102,12 +102,9 @@ final class PowerMonitorTests: XCTestCase {
         }
     }
 
-    private func waitUntil(_ what: String, _ condition: () -> Bool) async {
-        let deadline = Date().addingTimeInterval(5)
-        while !condition(), Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        XCTAssertTrue(condition(), what)
+    private func waitUntil(_ what: String, _ condition: @MainActor () -> Bool) async {
+        let matched = await InsomniaTests.waitUntil(timeout: 5, condition)
+        XCTAssertTrue(matched, what)
     }
 
     /// The menu's refresh never counts a miss: the count only moves on the
@@ -139,7 +136,7 @@ final class PowerMonitorTests: XCTestCase {
     /// one; the recheck makes it two and reports the change.
     func testMenuRefreshDuringAMissDoesNotHideTheSecondMissFromTheFloorRules() async {
         let reads = Reads()
-        let monitor = PowerMonitor(reader: { reads.read() }, recheckDelay: .milliseconds(50))
+        let monitor = PowerMonitor(reader: { reads.read() }, recheckDelay: .milliseconds(15))
         var changes = 0
         monitor.onChange = { changes += 1 }
 
@@ -160,7 +157,7 @@ final class PowerMonitorTests: XCTestCase {
     func testMenuRefreshStartsTheRecheckWhenTheBatteryTurnsUnreadable() async {
         let reads = Reads()
         reads.next = (.percent(80), false)
-        let monitor = PowerMonitor(reader: { reads.read() }, recheckDelay: .milliseconds(50))
+        let monitor = PowerMonitor(reader: { reads.read() }, recheckDelay: .milliseconds(15))
         var changes = 0
         monitor.onChange = { changes += 1 }
 
@@ -182,7 +179,7 @@ final class PowerMonitorTests: XCTestCase {
     /// readable again it stops re-reading.
     func testUnreadableBatteryIsRecheckedWhileStarted() async {
         let reads = Reads()
-        let monitor = PowerMonitor(reader: { reads.read() }, recheckDelay: .milliseconds(50))
+        let monitor = PowerMonitor(reader: { reads.read() }, recheckDelay: .milliseconds(15))
         var changes = 0
         monitor.onChange = { changes += 1 }
 
@@ -202,14 +199,14 @@ final class PowerMonitorTests: XCTestCase {
         await waitUntil("recovery never seen") { monitor.battery == .percent(80) }
         XCTAssertEqual(changes, 2)
         let after = reads.count
-        try? await Task.sleep(for: .milliseconds(200))
+        try? await Task.sleep(for: .milliseconds(60))
         XCTAssertEqual(reads.count, after, "still re-reading a readable battery")
     }
 
     /// Misses before a stop are not consecutive with the next start.
     func testStartBeginsAFreshCount() async {
         let reads = Reads()
-        let monitor = PowerMonitor(reader: { reads.read() }, recheckDelay: .milliseconds(50))
+        let monitor = PowerMonitor(reader: { reads.read() }, recheckDelay: .milliseconds(15))
         monitor.start()
         await waitUntil("second miss never reported") { monitor.battery == .unreadable(misses: 2) }
         monitor.stop()
@@ -220,16 +217,16 @@ final class PowerMonitorTests: XCTestCase {
 
     func testStopCancelsTheRecheck() async {
         let reads = Reads()
-        let monitor = PowerMonitor(reader: { reads.read() }, recheckDelay: .milliseconds(50))
+        let monitor = PowerMonitor(reader: { reads.read() }, recheckDelay: .milliseconds(15))
         monitor.start()
         monitor.stop()
         let after = reads.count
-        try? await Task.sleep(for: .milliseconds(200))
+        try? await Task.sleep(for: .milliseconds(60))
         XCTAssertEqual(reads.count, after, "re-read after stop")
         // Not started: a refresh schedules nothing.
         monitor.refreshBattery()
         let again = reads.count
-        try? await Task.sleep(for: .milliseconds(200))
+        try? await Task.sleep(for: .milliseconds(60))
         XCTAssertEqual(reads.count, again)
     }
 }

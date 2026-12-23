@@ -115,14 +115,33 @@ final class PackagingTests: XCTestCase {
         if let scratch { try? FileManager.default.removeItem(at: scratch) }
     }
 
+    private static let signedBundleCache = SignedBundleCache()
+
     /// A throwaway bundle laid out the way install.sh lays out Insomnia.app
     /// (Mach-O main executable, Info.plist, backstop.sh under
     /// Contents/Resources), ad-hoc signed afterwards so the resource seal
     /// covers the script. The executable is a copy of the built Insomnia. Nothing
     /// here touches an installed app, a LaunchAgent or a keychain.
-    private func makeSignedBundle(named name: String = "Insomnia") throws -> URL {
+    ///
+    /// When `mutable` is false (read-only tests), returns a process-cached
+    /// signed bundle directly. When `mutable` is true, clones the cached
+    /// bundle into this test's `scratch` directory (APFS copy-on-write) so
+    /// edits and re-signs stay isolated without paying for repeated codesign
+    /// invocations.
+    private func makeSignedBundle(named name: String = "Insomnia", mutable: Bool = false) throws -> URL {
+        let cached = try Self.signedBundleCache.bundle(named: name) { destination in
+            try Self.buildSignedBundle(named: name, at: destination)
+        }
+        guard mutable else { return cached }
+        let copyRoot = scratch.appendingPathComponent("copy-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: copyRoot, withIntermediateDirectories: true)
+        let copy = copyRoot.appendingPathComponent("\(name).app", isDirectory: true)
+        try FileManager.default.copyItem(at: cached, to: copy)
+        return copy
+    }
+
+    private static func buildSignedBundle(named name: String, at bundle: URL) throws {
         let fm = FileManager.default
-        let bundle = scratch.appendingPathComponent("\(name).app", isDirectory: true)
         try fm.createDirectory(at: bundle.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
         try fm.createDirectory(at: bundle.appendingPathComponent("Contents/Resources"), withIntermediateDirectories: true)
         let binary = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("Insomnia")
@@ -136,9 +155,26 @@ final class PackagingTests: XCTestCase {
             .write(to: bundle.appendingPathComponent("Contents/Info.plist"))
         let script = Paths.backstopScript(inBundle: bundle)
         try TestScripts.write("#!/bin/bash\nprintf 'ran %s\\n' \"$*\" >> \"$HOME/backstop.ran\"\n", to: script)
-        let sign = try run("/usr/bin/codesign", ["--force", "--sign", "-", bundle.path])
+        let sign = try runCommand("/usr/bin/codesign", ["--force", "--sign", "-", bundle.path])
         XCTAssertEqual(sign.status, 0, sign.output)
-        return bundle
+    }
+
+    private final class SignedBundleCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var bundles: [String: URL] = [:]
+
+        func bundle(named name: String, create: (URL) throws -> Void) throws -> URL {
+            try lock.withLock {
+                if let existing = bundles[name], FileManager.default.fileExists(atPath: existing.path) {
+                    return existing
+                }
+                let root = ProcessTestHome.root.appendingPathComponent("packaging-signed-cache-\(UUID().uuidString)", isDirectory: true)
+                let destination = root.appendingPathComponent("\(name).app", isDirectory: true)
+                try create(destination)
+                bundles[name] = destination
+                return destination
+            }
+        }
     }
 
     /// The two command lines the LaunchAgent can run. `native` is the app's
@@ -210,6 +246,10 @@ final class PackagingTests: XCTestCase {
     }
 
     private func run(_ exe: String, _ args: [String], environment: [String: String]? = nil, currentDirectory: URL? = nil) throws -> (status: Int32, output: String) {
+        try Self.runCommand(exe, args, environment: environment, currentDirectory: currentDirectory)
+    }
+
+    private static func runCommand(_ exe: String, _ args: [String], environment: [String: String]? = nil, currentDirectory: URL? = nil) throws -> (status: Int32, output: String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: exe)
         p.arguments = args
@@ -267,7 +307,7 @@ final class PackagingTests: XCTestCase {
     }
 
     private func checkAgentRunsTheSealedScriptOnlyWhileTheBundleSatisfiesItsRequirement(_ launcher: AgentLauncher) throws {
-        let bundle = try makeSignedBundle()
+        let bundle = try makeSignedBundle(mutable: true)
         let requirement = try CodeRequirement.designated(ofCodeAt: bundle)
         let home = scratch.appendingPathComponent("home", isDirectory: true)
         let ran = home.appendingPathComponent("backstop.ran")
@@ -318,7 +358,8 @@ final class PackagingTests: XCTestCase {
     }
 
     func testNativeBackstopPreservesLiteralPathsAndTheScriptExitStatus() throws {
-        let bundle = try makeSignedBundle(named: "Quoted ' & $ bundle")
+        let bundle = scratch.appendingPathComponent("Quoted ' & $ bundle.app", isDirectory: true)
+        try Self.buildSignedBundle(named: "Quoted ' & $ bundle", at: bundle)
         let script = Paths.backstopScript(inBundle: bundle)
         try (String(contentsOf: script, encoding: .utf8) + "exit 7\n").write(to: script, atomically: true, encoding: .utf8)
         let signed = try run("/usr/bin/codesign", ["--force", "--sign", "-", bundle.path])
@@ -336,7 +377,7 @@ final class PackagingTests: XCTestCase {
     /// pinned to it refuses every run. pin() runs the agent's check as well
     /// and refuses the bundle, so arm() fails with the reason.
     func testPinRefusesABundleWhoseSealedScriptWasEditedAfterSigning() throws {
-        let bundle = try makeSignedBundle()
+        let bundle = try makeSignedBundle(mutable: true)
         let requirement = try CodeRequirement.designated(ofCodeAt: bundle)
         // The test host is not an app bundle, so pin() takes the development
         // path: the requirement comes from the bundle on disk.
@@ -359,7 +400,7 @@ final class PackagingTests: XCTestCase {
     /// bundle ad hoc under the running app; the bundle then carries a new
     /// requirement, and pin() refuses it instead of publishing it.
     func testPinOfTheRunningAppRefusesABundleReSignedSinceLaunch() throws {
-        let bundle = try makeSignedBundle()
+        let bundle = try makeSignedBundle(mutable: true)
         let launched = CodeRequirement.RunningCode(path: bundle, requirement: try CodeRequirement.designated(ofCodeAt: bundle))
         XCTAssertEqual(try CodeRequirement.pin(bundle: bundle, running: { launched }, mainBundle: bundle), launched.requirement)
 
@@ -710,6 +751,7 @@ final class PackagingTests: XCTestCase {
         let url = resources.appendingPathComponent("AppIcon.icns")
         let source = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil))
         var members: [String] = []
+        var rendered: [Int: IconPixels] = [:]
         for index in 0..<CGImageSourceGetCount(source) {
             let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, index, nil), "member \(index) does not decode")
             let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any]
@@ -718,7 +760,14 @@ final class PackagingTests: XCTestCase {
             let member = "\(pixels)px at \(dpi) dpi"
             members.append(member)
             XCTAssertEqual(image.height, pixels, "the \(member) member is not square")
-            let drawn = IconPixels(try XCTUnwrap(AppIconArtwork.render(pixels: pixels)))
+            let drawn: IconPixels
+            if let existing = rendered[pixels] {
+                drawn = existing
+            } else {
+                let fresh = IconPixels(try XCTUnwrap(AppIconArtwork.render(pixels: pixels)))
+                rendered[pixels] = fresh
+                drawn = fresh
+            }
             let differences = IconPixels(image).differences(from: drawn, tolerance: 32)
             XCTAssertLessThan(differences, max(pixels * pixels / 1000, 3), "the \(member) member differs from the artwork at \(differences) pixels; run scripts/generate-app-icon.sh")
         }

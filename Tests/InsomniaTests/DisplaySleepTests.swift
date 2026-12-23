@@ -63,11 +63,7 @@ final class DisplaySleepTests: XCTestCase {
         XCTAssertTrue(controller.pendingTickArmed)
 
         func settles(_ armed: Bool) async -> Bool {
-            let deadline = Date().addingTimeInterval(2)
-            while controller.pendingTickArmed != armed, Date() < deadline {
-                try? await Task.sleep(for: .milliseconds(10))
-            }
-            return controller.pendingTickArmed == armed
+            await waitUntil { controller.pendingTickArmed == armed }
         }
         m.displaysAsleepChanged(true)
         let stopped = await settles(false)
@@ -79,10 +75,7 @@ final class DisplaySleepTests: XCTestCase {
         XCTAssertEqual(controller.model.pendingCountdown, "0:58:30")
 
         await gate.open()
-        let deadline = Date().addingTimeInterval(2)
-        while controller.model.phase != .running, Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        _ = await waitUntil { controller.model.phase == .running }
         XCTAssertEqual(controller.model.phase, .running)
         XCTAssertFalse(controller.pendingTickArmed)
         await m.end(reason: .user)

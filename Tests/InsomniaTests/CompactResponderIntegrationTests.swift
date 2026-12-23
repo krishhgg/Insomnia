@@ -106,11 +106,6 @@ final class CompactResponderIntegrationTests: XCTestCase {
     }
 
     private func eventually(_ condition: @MainActor () -> Bool) async -> Bool {
-        let deadline = Date().addingTimeInterval(2)
-        while Date() < deadline {
-            if condition() { return true }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        return condition()
+        await InsomniaTests.waitUntil(condition)
     }
 }

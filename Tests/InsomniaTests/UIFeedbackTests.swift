@@ -299,7 +299,6 @@ final class UIFeedbackTests: XCTestCase {
 
     @MainActor
     private func settle(_ complete: @MainActor () -> Bool) async {
-        let deadline = Date().addingTimeInterval(2)
-        while !complete(), Date() < deadline { try? await Task.sleep(for: .milliseconds(10)) }
+        _ = await waitUntil(complete)
     }
 }

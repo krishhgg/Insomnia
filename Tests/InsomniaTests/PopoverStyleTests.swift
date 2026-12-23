@@ -164,7 +164,9 @@ final class PopoverStyleTests: XCTestCase {
         defer { window.orderOut(nil) }
         window.contentView = host
         window.orderFrontRegardless()
-        try? await Task.sleep(for: .seconds(0.3))
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+        await settleQueuedRequests()
         NSApp.sendEvent(NSEvent.mouseEvent(
             with: .leftMouseDown, location: NSPoint(x: 10, y: 10), modifierFlags: [],
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
@@ -711,12 +713,14 @@ final class PopoverStyleTests: XCTestCase {
         open()
         rig.controller.dismissUnlessOnItemOrPopover(at: outside)
         recorder.active = false
-        try? await Task.sleep(for: .milliseconds(50))
+        await mainQueueTurn()
+        await settleQueuedRequests()
         open()
         rig.controller.dismissUnlessOnItemOrPopover(at: outside)
         open()
         rig.controller.clickedInApp(window: other, at: .zero)
-        try? await Task.sleep(for: .milliseconds(50))
+        await mainQueueTurn()
+        await settleQueuedRequests()
         XCTAssertEqual(recorder.yields.count, 4)
         open()
         rig.controller.openSettingsFromPopover()
@@ -755,16 +759,15 @@ final class PopoverStyleTests: XCTestCase {
         defer { rig.h.home.destroy() }
         let window = rig.anchor()
         defer { window.close() }
-        rig.controller.itemClickGrace = 0.05
+        rig.controller.itemClickGrace = 0.015
         let onItem = NSPoint(x: window.frame.midX, y: window.frame.midY)
 
         rig.controller.openPopover()
         recorder.active = false
         rig.controller.resignedActive(pointer: onItem)
         XCTAssertTrue(rig.model.popoverShown, "left to an item click for a moment")
-        for _ in 0..<200 where rig.model.popoverShown {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        let closed = await eventually { !rig.model.popoverShown }
+        XCTAssertTrue(closed, "no click came")
         XCTAssertFalse(rig.model.popoverShown, "no click came")
 
         // The item's own click: the resign, then its action closes the
@@ -776,7 +779,7 @@ final class PopoverStyleTests: XCTestCase {
         rig.controller.togglePopover()
         XCTAssertFalse(rig.model.popoverShown)
         rig.controller.togglePopover()
-        try? await Task.sleep(for: .milliseconds(200))
+        try? await Task.sleep(for: .milliseconds(50))
         XCTAssertTrue(rig.model.popoverShown, "the wait belonged to the earlier opening")
 
         rig.controller.resignedActive(pointer: NSPoint(x: window.frame.minX - 40, y: window.frame.midY))
@@ -800,7 +803,7 @@ final class PopoverStyleTests: XCTestCase {
         defer { rig.h.home.destroy() }
         let window = rig.anchor()
         defer { window.close() }
-        rig.controller.itemClickGrace = 0.05
+        rig.controller.itemClickGrace = 0.015
         let onItem = NSPoint(x: window.frame.midX, y: window.frame.midY)
         let inPopover = NSPoint(x: window.frame.midX, y: window.frame.minY - 40)
 
@@ -831,14 +834,15 @@ final class PopoverStyleTests: XCTestCase {
                 recorder.active = true
             }
             recorder.active = recorder.lastRequestActivates
-            try? await Task.sleep(for: .milliseconds(200))
+            try? await Task.sleep(for: .milliseconds(50))
             XCTAssertTrue(rig.model.popoverShown, label)
             XCTAssertTrue(recorder.active, "\(label): Insomnia is in front, so the fields take typing")
 
             // Leaving for real still closes it once the wait is over.
             recorder.active = false
             rig.controller.resignedActive(pointer: inPopover)
-            try? await Task.sleep(for: .milliseconds(200))
+            let leftClosed = await eventually { !rig.model.popoverShown }
+            XCTAssertTrue(leftClosed, label)
             XCTAssertFalse(rig.model.popoverShown, label)
         }
 
@@ -948,13 +952,14 @@ final class PopoverStyleTests: XCTestCase {
         XCTAssertEqual(recorder.yields.count, yields, "no activation is on its way")
 
         // One the system turned down never lands.
-        rig.controller.yieldLandingWindow = 0.05
+        rig.controller.yieldLandingWindow = 0.015
         recorder.active = false
         recorder.front = editor
         rig.controller.openPopover()
         rig.controller.togglePopover()
         XCTAssertTrue(rig.controller.awaitsActivation)
-        try await Task.sleep(for: .milliseconds(200))
+        let expired = await eventually { !rig.controller.awaitsActivation }
+        XCTAssertTrue(expired, "the wait is over")
         XCTAssertFalse(rig.controller.awaitsActivation, "the wait is over")
         activationLands()
         XCTAssertEqual(recorder.yields.count, yields)
@@ -978,7 +983,7 @@ final class PopoverStyleTests: XCTestCase {
         defer { rig.h.home.destroy() }
         let window = rig.anchor()
         defer { window.close() }
-        rig.controller.itemClickGrace = 0.05
+        rig.controller.itemClickGrace = 0.015
         recorder.active = false
         rig.controller.openPopover()
         recorder.active = true
@@ -1011,14 +1016,13 @@ final class PopoverStyleTests: XCTestCase {
         rig.controller.resignedActive(pointer: inside)
         XCTAssertTrue(rig.model.popoverShown, "left to the click for a moment")
         recorder.active = true
-        try? await Task.sleep(for: .milliseconds(200))
+        try? await Task.sleep(for: .milliseconds(50))
         XCTAssertTrue(rig.model.popoverShown, "Insomnia came back, so the popover stays")
 
         recorder.active = false
         rig.controller.resignedActive(pointer: inside)
-        for _ in 0..<200 where rig.model.popoverShown {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        let dismissed = await eventually { !rig.model.popoverShown }
+        XCTAssertTrue(dismissed, "another app is in front after the wait")
         XCTAssertFalse(rig.model.popoverShown, "another app is in front after the wait")
         XCTAssertEqual(recorder.yields, [], "focus stays with that app")
     }
@@ -1117,12 +1121,7 @@ final class PopoverStyleTests: XCTestCase {
 
     @MainActor
     private func eventually(_ condition: @MainActor () -> Bool) async -> Bool {
-        let deadline = Date().addingTimeInterval(2)
-        while Date() < deadline {
-            if condition() { return true }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        return condition()
+        await waitUntil(timeout: 2, condition)
     }
 }
 

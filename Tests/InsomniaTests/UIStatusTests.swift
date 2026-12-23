@@ -21,10 +21,8 @@ final class UIStatusTests: XCTestCase {
         XCTAssertEqual(lab.model.phase, .starting)
         XCTAssertFalse(lab.model.slotsPresent)
         await gate.open()
-        let deadline = Date().addingTimeInterval(2)
-        while lab.model.phase != .running, Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        let running = await waitUntil { lab.model.phase == .running }
+        XCTAssertTrue(running)
         XCTAssertEqual(lab.model.phase, .running)
         let session = try XCTUnwrap(lab.manager.session)
         XCTAssertEqual(session.endsAt.timeIntervalSince(session.startedAt), 4 * 3600)
@@ -48,10 +46,8 @@ final class UIStatusTests: XCTestCase {
         lab.manager.config.oneClickStart = true
         lab.manager.config.defaultPreset = 1800
         lab.controller.iconTapped(modifiers: [])
-        let deadline = Date().addingTimeInterval(2)
-        while !lab.manager.isActive, Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        let active = await waitUntil { lab.manager.isActive }
+        XCTAssertTrue(active)
         let session = try XCTUnwrap(lab.manager.session)
         XCTAssertEqual(session.endsAt.timeIntervalSince(session.startedAt), 1800)
         await lab.manager.end(reason: .user)
@@ -67,10 +63,8 @@ final class UIStatusTests: XCTestCase {
         lab.manager.config.oneClickStart = true
         lab.h.backstop.failArm = true
         lab.controller.iconTapped(modifiers: [])
-        let deadline = Date().addingTimeInterval(2)
-        while lab.model.phase == .starting, Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        let settled = await waitUntil { lab.model.phase != .starting }
+        XCTAssertTrue(settled)
         XCTAssertFalse(lab.manager.isActive)
         XCTAssertEqual(lab.model.phase, .entering(.start))
         XCTAssertEqual(lab.model.input.total, 4 * 3600)
@@ -885,17 +879,33 @@ final class UIStatusTests: XCTestCase {
             return max(StatusItemController.makeHostingView(root).fittingSize.width.rounded(.up), 24)
         }
 
-        /// Let the layout report and the pills stagger in.
+        /// Wait for the layout report and the pills to finish staggering in.
         func settleOpen() async {
-            try? await Task.sleep(for: .milliseconds(300))
+            _ = await InsomniaTests.waitUntil(timeout: 2) {
+                model.visiblePills == DurationInput.Field.allCases.count
+                    && model.focusVisible
+                    && probe.applied.last == controller.widthTarget
+            }
         }
 
-        /// Wait out a close: the fold's stagger and settle, then the
-        /// layout's own report of the landed width has time to arrive.
+        /// Wait for an active collapse to remove the slots and commit its width.
+        func waitUntilClosed() async {
+            let slotsLeft = await InsomniaTests.waitUntil(timeout: 3) {
+                !model.slotsPresent && !model.pillsCollapsing
+            }
+            guard slotsLeft else { return }
+            let expectedWidth = widthWithoutSlots(phase: model.phase)
+            _ = await InsomniaTests.waitUntil(timeout: 3) {
+                controller.widthTarget == expectedWidth
+                    && probe.applied.last == expectedWidth
+            }
+        }
+
+        /// Wait past the full duration of a dropped/cancelled fold to prove its
+        /// scheduled landing never fires.
         func settleClose() async {
-            let landed = Int((Motion.staggerDelay(index: 2, count: 3, reversed: false) + Motion.retractSettle()) * 1000) + 250
+            let landed = Int((Motion.staggerDelay(index: 2, count: 3, reversed: false) + Motion.retractSettle()) * 1000) + 80
             try? await Task.sleep(for: .milliseconds(landed))
-            try? await Task.sleep(for: .milliseconds(100))
         }
     }
 
@@ -909,7 +919,8 @@ final class UIStatusTests: XCTestCase {
         let lab = Lab()
         defer { lab.tearDown() }
         await lab.manager.start(duration: 3600)
-        try? await Task.sleep(for: .milliseconds(200))
+        let running = await waitUntil { lab.model.phase == .running }
+        XCTAssertTrue(running)
         XCTAssertEqual(lab.model.phase, .running)
         lab.controller.expand(mode: .extend)
         await lab.settleOpen()
@@ -918,11 +929,12 @@ final class UIStatusTests: XCTestCase {
         XCTAssertTrue(lab.model.pillsCollapsing)
         // The session ends while the pills are still folding.
         await lab.manager.end(reason: .user)
-        try? await Task.sleep(for: .milliseconds(50))
+        let switchedToStart = await waitUntil { lab.model.phase == .entering(.start) }
+        XCTAssertTrue(switchedToStart)
         XCTAssertTrue(lab.model.slotsPresent, "still closing")
         XCTAssertEqual(lab.model.phase, .entering(.start), "the ended session turns the extend pills into start pills")
 
-        await lab.settleClose()
+        await lab.waitUntilClosed()
         XCTAssertFalse(lab.manager.isActive)
         XCTAssertEqual(lab.model.phase, .idle, "read at the landing: no countdown for a session that is over")
         XCTAssertEqual(lab.model.visiblePills, 0)
@@ -931,12 +943,7 @@ final class UIStatusTests: XCTestCase {
 
     @MainActor
     private func waitUntil(_ timeout: TimeInterval = 2, _ condition: @MainActor () -> Bool) async -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if condition() { return true }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        return condition()
+        await InsomniaTests.waitUntil(timeout: timeout, condition)
     }
 
     /// Opening puts the three slots in the layout before any pill shows
@@ -1019,13 +1026,16 @@ final class UIStatusTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(controller.hostWidth, controller.widthTarget, "open: the host grew to the pills' width")
 
         controller.collapse()
-        await lab.settleClose()
+        await lab.waitUntilClosed()
         XCTAssertEqual(controller.model.phase, .idle)
         XCTAssertFalse(controller.model.slotsPresent)
         XCTAssertEqual(controller.widthTargetChangeCount, 3, "close: one relayout")
 
         await manager.start(duration: 3600)
-        try? await Task.sleep(for: .milliseconds(300))
+        let running = await waitUntil {
+            controller.model.phase == .running && controller.widthTargetChangeCount == 4 && lab.probe.applied.count == 4
+        }
+        XCTAssertTrue(running)
         XCTAssertEqual(controller.model.phase, .running)
         XCTAssertEqual(controller.widthTargetChangeCount, 4, "countdown and ring: one relayout")
 
@@ -1034,7 +1044,7 @@ final class UIStatusTests: XCTestCase {
         XCTAssertEqual(controller.widthTargetChangeCount, 5, "open over a session: one relayout")
 
         controller.collapse()
-        await lab.settleClose()
+        await lab.waitUntilClosed()
         XCTAssertEqual(controller.model.phase, .running)
         XCTAssertFalse(controller.model.slotsPresent)
         XCTAssertEqual(controller.widthTargetChangeCount, 6, "close to the countdown: one relayout")
@@ -1147,18 +1157,18 @@ final class UIStatusTests: XCTestCase {
         )
         // Removing the slots retargets the eye; its reserved native width
         // remains until that return animation finishes, then releases once.
-        let widthSettle = Motion.itemResizeDuration + Motion.collapseSettleMargin
-        try? await Task.sleep(for: .seconds(widthSettle + 0.1))
+        let widthLanded = await waitUntil(2) {
+            lab.probe.applied.count > written && lab.probe.applied.last == controller.widthTarget
+        }
+        XCTAssertTrue(widthLanded)
         XCTAssertEqual(controller.widthTarget, lab.widthWithoutSlots(phase: .starting), "the width retargets once, after the slots left")
         XCTAssertEqual(lab.probe.applied.count, written + 1)
         XCTAssertEqual(lab.probe.applied.last, controller.widthTarget, "the native reservation releases after the eye arrives")
         XCTAssertEqual(lab.probe.writesWhileFolding, 0, lab.probe.foldingWrites.joined(separator: "; "))
 
         await gate.open()
-        let confirmBy = Date().addingTimeInterval(2)
-        while controller.model.phase != .running, Date() < confirmBy {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        let confirmed = await waitUntil { controller.model.phase == .running }
+        XCTAssertTrue(confirmed)
         XCTAssertEqual(controller.model.phase, .running)
         XCTAssertFalse(controller.model.slotsPresent)
         XCTAssertFalse(controller.model.pillsCollapsing)
@@ -1256,7 +1266,8 @@ final class UIStatusTests: XCTestCase {
         defer { lab.tearDown() }
         let controller = lab.controller
         await lab.manager.start(duration: 3600)
-        try? await Task.sleep(for: .milliseconds(200))
+        let running = await waitUntil { controller.model.phase == .running }
+        XCTAssertTrue(running)
         XCTAssertEqual(controller.model.phase, .running)
 
         controller.expand(mode: .extend)
@@ -1305,10 +1316,8 @@ final class UIStatusTests: XCTestCase {
         XCTAssertTrue(controller.model.slotsPresent, "mid-fold")
         await gate.open()
 
-        let deadline = Date().addingTimeInterval(2)
-        while !controller.model.phase.isEntering, Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        let reopened = await waitUntil { controller.model.phase.isEntering }
+        XCTAssertTrue(reopened)
         XCTAssertEqual(controller.model.phase, .entering(.start))
         XCTAssertTrue(controller.model.slotsPresent)
         XCTAssertFalse(controller.model.pillsCollapsing)
@@ -1336,24 +1345,23 @@ final class UIStatusTests: XCTestCase {
         XCTAssertFalse(controller.model.startErrorShown, "hidden with the retry")
         XCTAssertNotNil(controller.model.startError, "but its room is kept")
         XCTAssertEqual(controller.widthTarget, withLabel, "no narrowing under the fold")
-        await lab.settleClose()
+        let slotsLeft = await waitUntil(3) { !controller.model.slotsPresent }
+        XCTAssertTrue(slotsLeft)
         XCTAssertFalse(controller.model.slotsPresent)
         XCTAssertNil(controller.model.startError, "cleared with the slots")
         // The layout reports after the slots leave, then the eye's return
         // animation releases its native reservation. Observe that write;
         // the fold's fixed wait alone cannot prove both callbacks ran.
-        let widthBy = Date().addingTimeInterval(5)
-        while (lab.probe.applied.count == written || lab.probe.applied.last != controller.widthTarget), Date() < widthBy {
-            try? await Task.sleep(for: .milliseconds(10))
+        let widthLanded = await waitUntil(5) {
+            lab.probe.applied.count > written && lab.probe.applied.last == controller.widthTarget
         }
+        XCTAssertTrue(widthLanded)
         XCTAssertEqual(lab.probe.applied.count, written + 1, "one write, after the slots left")
         XCTAssertEqual(lab.probe.applied.last, controller.widthTarget, "the native reservation reached the reported width")
         XCTAssertEqual(lab.probe.slotsAtWrite.last, false, "the write happened after the slots left")
         XCTAssertEqual(lab.probe.writesWhileFolding, 0, lab.probe.foldingWrites.joined(separator: "; "))
-        let confirmBy = Date().addingTimeInterval(2)
-        while controller.model.phase != .running, Date() < confirmBy {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        let confirmed = await waitUntil { controller.model.phase == .running }
+        XCTAssertTrue(confirmed)
         XCTAssertEqual(controller.model.phase, .running)
     }
 
@@ -1376,12 +1384,11 @@ final class UIStatusTests: XCTestCase {
         controller.focus(.hours)
         XCTAssertTrue(controller.model.input.append(digit: 2, to: .hours))
         controller.commit()
-        let refusedBy = Date().addingTimeInterval(2)
-        while !controller.model.phase.isEntering, Date() < refusedBy {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        let refused = await waitUntil { controller.model.phase.isEntering }
+        XCTAssertTrue(refused)
         XCTAssertEqual(controller.model.phase, .entering(.start))
-        await lab.settleClose()
+        let labelLaidOut = await waitUntil { controller.widthTarget > pillsWidth }
+        XCTAssertTrue(labelLaidOut)
         XCTAssertEqual(controller.model.startError, MenuBarModel.startFailedText)
         let withLabel = controller.widthTarget
         XCTAssertGreaterThan(withLabel, pillsWidth)
@@ -1430,7 +1437,7 @@ final class UIStatusTests: XCTestCase {
         controller.collapse()
         XCTAssertTrue(controller.model.pillsCollapsing)
         XCTAssertEqual(controller.model.phase, .entering(.start))
-        await lab.settleClose()
+        await lab.waitUntilClosed()
         XCTAssertFalse(controller.model.slotsPresent)
         XCTAssertFalse(controller.model.pillsCollapsing)
         XCTAssertEqual(controller.model.phase, .idle)
@@ -1449,17 +1456,15 @@ final class UIStatusTests: XCTestCase {
         XCTAssertTrue(controller.model.slotsPresent)
         XCTAssertTrue(controller.model.pillsCollapsing)
         XCTAssertNotNil(controller.model.pendingCountdown)
-        await lab.settleClose()
+        await lab.waitUntilClosed()
         XCTAssertFalse(controller.model.slotsPresent, "left once")
         XCTAssertFalse(controller.model.pillsCollapsing)
         XCTAssertEqual(controller.model.phase, .starting)
         XCTAssertEqual(controller.widthTarget, lab.widthWithoutSlots(phase: .starting))
         XCTAssertLessThanOrEqual(controller.widthTargetChangeCount - changes, 2, "at most the slots' report and the countdown")
         await gate.open()
-        let confirmBy = Date().addingTimeInterval(2)
-        while controller.model.phase != .running, Date() < confirmBy {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        let confirmed = await waitUntil { controller.model.phase == .running }
+        XCTAssertTrue(confirmed)
         XCTAssertEqual(controller.model.phase, .running)
         XCTAssertFalse(controller.model.slotsPresent)
     }
@@ -1493,18 +1498,14 @@ final class UIStatusTests: XCTestCase {
         XCTAssertTrue(controller.pendingTickArmed)
         // Only a tick can move the text, and it moves to what the clock reads.
         clock.advance(1)
-        let deadline = Date().addingTimeInterval(5)
-        while controller.model.pendingCountdown == "2:00:00", Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(20))
-        }
+        let ticked = await waitUntil(5) { controller.model.pendingCountdown != "2:00:00" }
+        XCTAssertTrue(ticked)
         XCTAssertEqual(controller.model.pendingCountdown, "1:59:59")
         XCTAssertEqual(controller.model.phase, .starting)
 
         await gate.open()
-        let confirmBy = Date().addingTimeInterval(2)
-        while controller.model.phase != .running, Date() < confirmBy {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        let confirmed = await waitUntil { controller.model.phase == .running }
+        XCTAssertTrue(confirmed)
         XCTAssertEqual(controller.model.phase, .running)
         XCTAssertFalse(controller.pendingTickArmed)
         XCTAssertNil(controller.model.pendingProjection)
@@ -2154,15 +2155,14 @@ final class UIStatusTests: XCTestCase {
 
         source.watts = 12
         source.isCharging = true
-        for _ in 0..<200 where controller.model.popoverPower?.watts != 12 {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        let updated = await waitUntil { controller.model.popoverPower?.watts == 12 }
+        XCTAssertTrue(updated)
         XCTAssertEqual(controller.model.popoverPower?.watts, 12, "a battery change reads them again")
         controller.closePopover()
         let closed = source.powerReads
         source.isCharging = false
-        await Task.yield()
-        try? await Task.sleep(for: .milliseconds(50))
+        await settleQueuedRequests()
+        try? await Task.sleep(for: .milliseconds(20))
         XCTAssertEqual(source.powerReads, closed, "nothing is read while the popover is closed")
     }
 
@@ -2177,17 +2177,16 @@ final class UIStatusTests: XCTestCase {
         let source = CountingStatusSource()
         source.watts = -6.5
         let controller = StatusItemController(manager: popoverManager(h), status: source, showSettings: {})
-        controller.popoverPowerInterval = 0.05
+        controller.popoverPowerInterval = 0.015
         controller.openPopover()
         XCTAssertEqual(controller.model.popoverPower?.watts, -6.5)
         source.watts = -9
-        for _ in 0..<200 where controller.model.popoverPower?.watts != -9 {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        let updated = await waitUntil { controller.model.popoverPower?.watts == -9 }
+        XCTAssertTrue(updated)
         XCTAssertEqual(controller.model.popoverPower?.watts, -9)
         controller.closePopover()
         let closed = source.powerReads
-        try? await Task.sleep(for: .milliseconds(200))
+        try? await Task.sleep(for: .milliseconds(60))
         XCTAssertEqual(source.powerReads, closed, "nothing is read while the popover is closed")
         XCTAssertNil(controller.popoverPowerTick)
     }
@@ -2211,21 +2210,19 @@ final class UIStatusTests: XCTestCase {
 
         // The observer's change, with the timer's 10 s far off.
         source.thermalState = .critical
-        for _ in 0..<200 where controller.model.popoverPower?.thermal != .critical {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        let becameCritical = await waitUntil { controller.model.popoverPower?.thermal == .critical }
+        XCTAssertTrue(becameCritical)
         XCTAssertEqual(thermalRows, ["Thermal: critical"], "a reported change redraws the row")
         controller.closePopover()
 
         // No session keeps thermalState current: only a read now sees the
         // Mac cool.
-        controller.popoverPowerInterval = 0.05
+        controller.popoverPowerInterval = 0.015
         controller.openPopover()
         XCTAssertEqual(thermalRows, ["Thermal: critical"])
         source.systemThermal = .nominal
-        for _ in 0..<200 where controller.model.popoverPower?.thermal != .nominal {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        let cooled = await waitUntil { controller.model.popoverPower?.thermal == .nominal }
+        XCTAssertTrue(cooled)
         XCTAssertEqual(thermalRows, [], "the timer reads the state again")
         controller.closePopover()
     }
@@ -2242,19 +2239,16 @@ final class UIStatusTests: XCTestCase {
         var timer: Timer?
         do {
             let controller = StatusItemController(manager: popoverManager(h), status: source, showSettings: {})
-            controller.popoverPowerInterval = 0.05
+            controller.popoverPowerInterval = 0.015
             controller.openPopover()
             timer = controller.popoverPowerTick
             released = controller
         }
-        for _ in 0..<100 where released != nil {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        _ = await waitUntil(1) { released == nil }
         try XCTSkipIf(released != nil, "the controller is still held elsewhere")
         let tick = try XCTUnwrap(timer)
-        for _ in 0..<100 where tick.isValid {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        let invalidated = await waitUntil(1) { !tick.isValid }
+        XCTAssertTrue(invalidated)
         XCTAssertFalse(tick.isValid)
     }
 
@@ -2710,7 +2704,15 @@ final class UIStatusTests: XCTestCase {
             showSettings: {},
             makeWidthWriter: { apply in probe.make(apply: apply) }
         )
-        try? await Task.sleep(for: .milliseconds(100))
+        func flushLayout() async {
+            controller.nativeStatusItem.button?.layoutSubtreeIfNeeded()
+            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                DispatchQueue.main.async { done.resume() }
+            }
+            await settleQueuedRequests()
+        }
+
+        await flushLayout()
         XCTAssertEqual(controller.widthTargetChangeCount, 1, "installing the host sets the idle width")
         XCTAssertGreaterThanOrEqual(controller.hostWidth, StatusRootView.width, "the host is laid out at the idle width, not left at zero")
         XCTAssertEqual(controller.hostWidth, controller.widthTarget)
@@ -2718,24 +2720,28 @@ final class UIStatusTests: XCTestCase {
 
         controller.openPopover()
         controller.model.texts = [.days: "12", .hours: "23", .minutes: "59"]
-        try? await Task.sleep(for: .milliseconds(100))
+        await flushLayout()
         controller.closePopover()
-        try? await Task.sleep(for: .milliseconds(100))
+        await flushLayout()
         XCTAssertEqual(controller.widthTargetChangeCount, 1, "the popover never moves the bar")
 
         await manager.start(duration: 3600)
-        try? await Task.sleep(for: .milliseconds(300))
+        let started = await waitUntil { controller.model.phase == .running }
+        XCTAssertTrue(started)
+        await flushLayout()
         XCTAssertEqual(controller.model.phase, .running)
         XCTAssertEqual(controller.widthTargetChangeCount, 1, "a session start never relays out the bar")
         XCTAssertEqual(controller.widthTarget, idle)
 
         controller.openPopover()
         controller.closePopover()
-        try? await Task.sleep(for: .milliseconds(100))
+        await flushLayout()
         XCTAssertEqual(controller.widthTargetChangeCount, 1)
 
         await manager.end(reason: .user)
-        try? await Task.sleep(for: .milliseconds(300))
+        let ended = await waitUntil { controller.model.phase == .idle }
+        XCTAssertTrue(ended)
+        await flushLayout()
         XCTAssertEqual(controller.model.phase, .idle)
         XCTAssertEqual(controller.widthTargetChangeCount, 1, "nor does its end")
         XCTAssertEqual(controller.widthTarget, idle)
@@ -2743,19 +2749,21 @@ final class UIStatusTests: XCTestCase {
 
         // The countdown on: one write as the session starts, one as it ends.
         manager.config.showMenuBarCountdown = true
-        try? await Task.sleep(for: .milliseconds(100))
+        await flushLayout()
         XCTAssertEqual(controller.widthTargetChangeCount, 1, "nothing to show while idle")
         await manager.start(duration: 3600)
-        try? await Task.sleep(for: .milliseconds(300))
+        let widened = await waitUntil { controller.widthTargetChangeCount == 2 && probe.applied.count == 2 }
+        XCTAssertTrue(widened)
         XCTAssertEqual(controller.widthTargetChangeCount, 2)
         XCTAssertGreaterThan(controller.widthTarget, idle)
         controller.openPopover()
         controller.model.texts = [.hours: "2"]
         controller.closePopover()
-        try? await Task.sleep(for: .milliseconds(100))
+        await flushLayout()
         XCTAssertEqual(controller.widthTargetChangeCount, 2)
         await manager.end(reason: .user)
-        try? await Task.sleep(for: .milliseconds(300))
+        let narrowed = await waitUntil { controller.widthTargetChangeCount == 3 && probe.applied.count == 3 }
+        XCTAssertTrue(narrowed)
         XCTAssertEqual(controller.widthTargetChangeCount, 3)
         XCTAssertEqual(controller.widthTarget, idle)
         XCTAssertEqual(probe.applied.count, 3)
@@ -2788,18 +2796,14 @@ final class UIStatusTests: XCTestCase {
         XCTAssertTrue(controller.pendingTickArmed)
         // Only a tick can move the text, and it moves to what the clock reads.
         clock.advance(1)
-        let deadline = Date().addingTimeInterval(5)
-        while controller.model.pendingCountdown == "2h", Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(20))
-        }
+        let ticked = await waitUntil(5) { controller.model.pendingCountdown != "2h" }
+        XCTAssertTrue(ticked)
         XCTAssertEqual(controller.model.pendingCountdown, "1h 59m")
         XCTAssertEqual(controller.model.phase, .starting)
 
         await gate.open()
-        let confirmBy = Date().addingTimeInterval(2)
-        while controller.model.phase != .running, Date() < confirmBy {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        let confirmed = await waitUntil { controller.model.phase == .running }
+        XCTAssertTrue(confirmed)
         XCTAssertEqual(controller.model.phase, .running)
         XCTAssertFalse(controller.pendingTickArmed)
         XCTAssertNil(controller.model.pendingProjection)

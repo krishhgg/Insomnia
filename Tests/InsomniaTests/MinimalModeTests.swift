@@ -65,11 +65,8 @@ final class MinimalModeTests: XCTestCase {
         file: StaticString = #filePath, line: UInt = #line,
         _ condition: @MainActor () -> Bool
     ) async {
-        let deadline = Date().addingTimeInterval(2)
-        while Date() < deadline, !condition() {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        XCTAssertTrue(condition(), message, file: file, line: line)
+        let matched = await waitUntil(condition)
+        XCTAssertTrue(matched, message, file: file, line: line)
     }
 
     @MainActor
