@@ -85,22 +85,33 @@ final class PopoverStyleTests: XCTestCase {
         let rig = Rig()
         defer { rig.h.home.destroy() }
         await rig.startSession(2 * 3600)
+        rig.model.phase = .running
         rig.h.clock.advance(30)
         rig.manager.refreshCountdown()
         let root = StatusRootView(
             model: rig.model, manager: rig.manager, onTapIcon: {}, onTapPill: { _ in },
             onTapCountdown: {}, onHoldEnd: {}, onWidthChange: { _ in }
         )
-        func redrawn(after seconds: TimeInterval) -> Bool {
-            let changed = Locked(false)
-            withObservationTracking { _ = root.body } onChange: { changed.value = true }
-            rig.h.clock.advance(seconds)
-            rig.manager.refreshCountdown()
-            return changed.value
-        }
-        XCTAssertFalse(redrawn(after: 1), "a second inside the same minute")
+        // Render once so SwiftUI installs the environment and tracks the
+        // bar's dependencies. The renderer reports changes on the main queue.
+        let renderer = ImageRenderer(content: root)
+        XCTAssertNotNil(renderer.cgImage)
+        let changed = Locked(false)
+        let observation = renderer.objectWillChange.sink { changed.value = true }
+        defer { withExtendedLifetime((renderer, observation)) {} }
+
+        let countdown = rig.manager.countdownText
+        rig.h.clock.advance(1)
+        rig.manager.refreshCountdown()
+        await mainQueueTurn()
+        XCTAssertNotEqual(rig.manager.countdownText, countdown)
+        XCTAssertFalse(changed.value, "a second inside the same minute")
         XCTAssertEqual(rig.manager.remainingText, "1h 59m")
-        XCTAssertTrue(redrawn(after: 60), "the next minute")
+
+        rig.h.clock.advance(60)
+        rig.manager.refreshCountdown()
+        await mainQueueTurn()
+        XCTAssertTrue(changed.value, "the next minute")
         XCTAssertEqual(rig.manager.remainingText, "1h 58m")
     }
 
