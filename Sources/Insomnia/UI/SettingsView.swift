@@ -65,6 +65,8 @@ struct SettingsView: View {
 
     @State private var editingApps = false
     @State private var editingHotspot = false
+    @State private var keepRunningSummary = ""
+    @State private var freezeSummary = ""
     @State private var minimalDuration = MinimalDurationSetting(seconds: Config().defaultPreset)
     @FocusState private var minimalDurationFocused: Bool
 
@@ -87,10 +89,23 @@ struct SettingsView: View {
         .onAppear {
             loginItem.refresh()
             minimalDuration = MinimalDurationSetting(seconds: manager.config.defaultPreset)
+            RunningApps.invalidateCache()
+            refreshAppSummaries()
         }
         .sheet(isPresented: $editingApps) { AppsSheet(manager: manager) }
         .sheet(isPresented: $editingHotspot) {
             HotspotSheet(manager: manager, secrets: secrets, locationPermission: locationPermission)
+        }
+        .onChange(of: [manager.config.agentList, manager.config.freezeList]) {
+            refreshAppSummaries()
+        }
+        .onChange(of: editingApps) {
+            if !editingApps { refreshAppSummaries() }
+        }
+        .onReceive(NSWorkspace.shared.publisher(for: \.runningApplications, options: [])) { apps in
+            guard !editingApps else { return }
+            RunningApps.invalidateCache()
+            refreshAppSummaries(running: apps.map(RunningApps.RunningProcess.init))
         }
         .onChange(of: manager.config.defaultPreset) {
             if !minimalDurationFocused {
@@ -100,6 +115,14 @@ struct SettingsView: View {
         .onChange(of: minimalDurationFocused) {
             if !minimalDurationFocused { commitMinimalDuration() }
         }
+    }
+
+    private func refreshAppSummaries(running: [RunningApps.RunningProcess]? = nil) {
+        let runningNames = RunningApps.runningNamesSnapshot(from: running)
+        keepRunningSummary = RunningApps.summary(
+            of: manager.config.apps(with: .keepRunning), runningNames: runningNames)
+        freezeSummary = RunningApps.summary(
+            of: manager.config.apps(with: .freeze), runningNames: runningNames)
     }
 
     private func commitMinimalDuration() {
@@ -155,12 +178,12 @@ struct SettingsView: View {
             LabeledContent {
             } label: {
                 Text("Keep running")
-                Text(RunningApps.summary(of: manager.config.apps(with: .keepRunning)))
+                Text(keepRunningSummary)
             }
             LabeledContent {
             } label: {
                 Text("Freeze when lid closes")
-                Text(RunningApps.summary(of: manager.config.apps(with: .freeze)))
+                Text(freezeSummary)
             }
             HStack {
                 Spacer()

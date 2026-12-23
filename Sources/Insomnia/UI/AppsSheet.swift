@@ -9,6 +9,10 @@ struct AppsSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var choosingApp = false
+    /// Listed apps present on this Mac, resolved and sorted by name.
+    @State private var installedApps: [RunningApps.InstalledApp] = []
+    /// Running non-Apple apps not yet listed, offered in Add App.
+    @State private var addCandidates: [RunningApps.Entry] = []
     /// Names of the apps the automatic lid-close scope would freeze right
     /// now (the freeze list excluded).
     @State private var wouldFreeze: [String] = []
@@ -16,7 +20,7 @@ struct AppsSheet: View {
     var body: some View {
         Form {
             Section {
-                ForEach(installedApps, id: \.self) { row(for: $0) }
+                ForEach(installedApps) { row(for: $0) }
                 HStack {
                     Spacer()
                     addMenu
@@ -60,28 +64,53 @@ struct AppsSheet: View {
             guard case .success(let url) = result else { return }
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
-            if let id = RunningApps.bundleID(ofAppAt: url) { add(id) }
+            if let id = RunningApps.bundleID(ofAppAt: url) {
+                let before = manager.config.listedApps
+                add(id)
+                // If `id` was already listed (for example a default app just
+                // registered with Launch Services), `listedApps` did not
+                // change, so refresh now to show the row.
+                if manager.config.listedApps == before {
+                    refreshApps()
+                }
+            }
         }
-        // The preview depends on the toggle, both lists and what is running.
-        .onAppear(perform: refreshWouldFreeze)
-        .onChange(of: manager.config) { refreshWouldFreeze() }
-        .onReceive(workspace.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in
-            refreshWouldFreeze()
+        // The lists and preview depend on config, Launch Services and what is running.
+        // Observe `runningApplications` via KVO rather than launch/terminate
+        // notifications so `LSUIElement` menu bar apps are included too.
+        .onAppear {
+            RunningApps.invalidateCache()
+            let running = RunningApps.workspace.runningApplications()
+            refreshApps(running: running)
+            refreshWouldFreeze(running: running)
         }
-        .onReceive(workspace.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
-            refreshWouldFreeze()
+        .onChange(of: manager.config) { oldConfig, newConfig in
+            if oldConfig.listedApps != newConfig.listedApps {
+                let running = RunningApps.workspace.runningApplications()
+                refreshApps(running: running)
+                refreshWouldFreeze(running: running)
+            } else {
+                refreshWouldFreeze()
+            }
+        }
+        .onReceive(NSWorkspace.shared.publisher(for: \.runningApplications, options: [])) { apps in
+            let running = apps.map(RunningApps.RunningProcess.init)
+            RunningApps.invalidateCache()
+            refreshApps(running: running)
+            refreshWouldFreeze(running: running)
         }
     }
 
-    private var workspace: NotificationCenter { NSWorkspace.shared.notificationCenter }
-
-    /// Listed apps this Mac has, by name.
-    private var installedApps: [String] {
-        manager.config.listedApps.filter(RunningApps.isInstalled).sorted(by: RunningApps.byName)
+    private func refreshApps(running: [RunningApps.RunningProcess]? = nil) {
+        let listed = manager.config.listedApps
+        let snapshot = running ?? RunningApps.workspace.runningApplications()
+        installedApps = RunningApps.installedApps(from: listed, running: snapshot)
+        addCandidates = RunningApps.candidates(excluding: listed, running: snapshot)
     }
 
-    private func row(for id: String) -> some View {
-        LabeledContent {
+    private func row(for app: RunningApps.InstalledApp) -> some View {
+        let id = app.bundleID
+        return LabeledContent {
             HStack {
                 Picker("When the lid closes", selection: rule(for: id)) {
                     Text("Keep running").tag(AppRule.keepRunning)
@@ -102,9 +131,9 @@ struct AppsSheet: View {
             }
         } label: {
             Label {
-                Text(RunningApps.displayName(for: id))
+                Text(app.displayName)
             } icon: {
-                Image(nsImage: RunningApps.icon(for: id))
+                Image(nsImage: app.icon)
                     .resizable()
                     .scaledToFit()
             }
@@ -121,11 +150,10 @@ struct AppsSheet: View {
 
     private var addMenu: some View {
         Menu("Add App") {
-            let apps = RunningApps.candidates(excluding: manager.config.listedApps)
-            ForEach(apps, id: \.bundleID) { app in
+            ForEach(addCandidates, id: \.bundleID) { app in
                 Button(app.name) { add(app.bundleID) }
             }
-            if !apps.isEmpty { Divider() }
+            if !addCandidates.isEmpty { Divider() }
             Button("Choose\u{2026}") { choosingApp = true }
         }
         .fixedSize()
@@ -152,10 +180,22 @@ struct AppsSheet: View {
     }
 
     /// Same planner as the lid-close action, over the apps running now.
-    private func refreshWouldFreeze() {
-        let selfID = Bundle.main.bundleIdentifier ?? Paths.bundleIdentifier
-        wouldFreeze = FreezePlanner.automaticCandidates(
-            config: manager.config, apps: Freezer.runningApps(), selfBundleId: selfID
+    private func refreshWouldFreeze(running: [RunningApps.RunningProcess]? = nil) {
+        wouldFreeze = Self.wouldFreezeNames(config: manager.config) {
+            running?.map(\.freezeRunningApp) ?? Freezer.runningApps()
+        }
+    }
+
+    /// Pure helper for `refreshWouldFreeze`, skipping `runningApps()` when
+    /// `freezeAllApps` is off.
+    static func wouldFreezeNames(
+        config: Config,
+        selfBundleId: String = Bundle.main.bundleIdentifier ?? Paths.bundleIdentifier,
+        runningApps: () -> [RunningApp] = { Freezer.runningApps() }
+    ) -> [String] {
+        guard config.freezeAllApps else { return [] }
+        return FreezePlanner.automaticCandidates(
+            config: config, apps: runningApps(), selfBundleId: selfBundleId
         ).map(\.name)
     }
 }
