@@ -3384,7 +3384,7 @@ final class SessionManager {
     func checkSleepHeld() async {
         guard mayHoldSleepAgain else { return }
         do {
-            if try await sleepGuard.isSleepDisabled() {
+            if try await sleepGuard.isSleepDisabledForPoll() {
                 markSleepHeld()
                 return
             }
@@ -3396,7 +3396,7 @@ final class SessionManager {
         let checked = await exclusive("sleep check") {
             guard self.maySetSleepAgain(since: ticket) else { return }
             do {
-                if try await self.sleepGuard.isSleepDisabled() {
+                if try await self.sleepGuard.isSleepDisabledForPoll() {
                     self.markSleepHeld()
                     return
                 }
