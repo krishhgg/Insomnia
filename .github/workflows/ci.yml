@@ -165,6 +165,9 @@ jobs:
           echo "tmux: $tmux_bin"
           "$tmux_bin" -V
 
+      - name: Test the XCTest summary
+        run: python3 -I .github/scripts/xctest-summary-test.py
+
       - name: Run tests
         id: tests
         # NSUnbufferedIO makes XCTest write each line as it happens. With
@@ -180,21 +183,31 @@ jobs:
         env:
           NSUnbufferedIO: "YES"
         run: |
-          INSOMNIA_TEST_SCRIPT_DUMP="$RUNNER_TEMP/test-scripts" swift test &
+          # Give the watchdog swift test's PID. Wait for tee separately so
+          # the summary sees the last line even when swift test fails.
+          capture=$(mktemp -d)
+          trap 'rm -rf "$capture"' EXIT
+          mkfifo "$capture/pipe"
+          # Stream the original log without interpreting it as runner commands.
+          token=$(uuidgen)
+          echo "::stop-commands::$token"
+          tee "$capture/log" < "$capture/pipe" &
+          tee_pid=$!
+          INSOMNIA_TEST_SCRIPT_DUMP="$RUNNER_TEMP/test-scripts" swift test > "$capture/pipe" 2>&1 &
           test_pid=$!
           for ((i = 0; i < 3000; i++)); do
             kill -0 "$test_pid" 2>/dev/null || break
             sleep 1
           done
+          status=0
+          timed_out=no
           if kill -0 "$test_pid" 2>/dev/null; then
-            echo "::error::swift test still running after 50 minutes; sampling xctest"
-            echo "::group::processes"
+            echo "swift test still running after 50 minutes; sampling xctest"
+            echo "Processes"
             ps -axo pid,ppid,stat,etime,command
-            echo "::endgroup::"
             for x in $(pgrep -x xctest); do
-              echo "::group::xctest pid $x"
+              echo "Sample of xctest pid $x"
               /usr/bin/sample "$x" 3 -mayDie || true
-              echo "::endgroup::"
             done
             # Collect the whole tree under swift test before anything dies:
             # a killed parent hands its children to launchd, and a test stuck
@@ -211,9 +224,37 @@ jobs:
             echo "killing the swift test process tree: ${tree[*]}"
             kill -KILL "${tree[@]}" 2>/dev/null || true
             pkill -KILL -x xctest 2>/dev/null || true
-            exit 1
+            status=1
+            timed_out=yes
+          else
+            wait "$test_pid" || status=$?
           fi
-          wait "$test_pid"
+
+          # An orphan may still hold the pipe open after swift test exits.
+          for ((i = 0; i < 5; i++)); do
+            kill -0 "$tee_pid" 2>/dev/null || break
+            sleep 1
+          done
+          if kill -0 "$tee_pid" 2>/dev/null; then
+            echo "swift test output pipe stayed open after exit"
+            kill "$tee_pid" 2>/dev/null || true
+          fi
+          capture_status=0
+          wait "$tee_pid" || capture_status=$?
+          printf '\n::%s::\n' "$token"
+          if [ "$capture_status" -ne 0 ]; then
+            echo "::warning::Test log capture ended early. Results may be incomplete."
+          fi
+          if [ "$timed_out" = yes ]; then
+            echo "::error::swift test timed out after 50 minutes"
+          fi
+          if ! python3 -I .github/scripts/xctest-summary.py < "$capture/log" >> "$GITHUB_STEP_SUMMARY"; then
+            if [ "$status" -eq 0 ]; then
+              echo "::error::swift test succeeded without a usable, nonempty XCTest report"
+              exit 1
+            fi
+          fi
+          exit "$status"
 
       - name: ShellCheck the scripts the tests wrote
         # A broken fake makes a test pass or fail for the wrong reason: a
