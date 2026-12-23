@@ -63,6 +63,183 @@ final class RecoverySafetyTests: XCTestCase {
 
     // MARK: Lifecycle under suspended operations (release the hold, then await)
 
+    func testExpiryWhileReconcileArmsRestoresOnlyJournaledSleep() async throws {
+        for (disabled, ours) in [(false, false), (true, false), (true, true)] {
+            let h = Harness(now: Date(timeIntervalSince1970: 2_000_000_000))
+            defer { h.home.destroy() }
+            let now = h.clock.now
+            try h.store.saveSession(Session(startedAt: now.addingTimeInterval(-59), endsAt: now.addingTimeInterval(1)))
+            if ours {
+                var state = RuntimeState()
+                state.sleepDisabledByUs = true
+                try h.store.saveState(state)
+            }
+            h.guardFake.sleepDisabled = disabled
+            h.clamshell.closed = ours
+            let gate = AsyncGate()
+            h.backstop.armGate = gate
+            let m = h.makeManager()
+
+            let reconcile = Task { await m.reconcile() }
+            await gate.waitUntilStarted()
+            h.clock.advance(2)
+            await gate.open()
+            await reconcile.value
+
+            XCTAssertEqual(h.guardFake.calls, ours ? ["disablesleep 0", "pmset -g"] : ["pmset -g"])
+            XCTAssertEqual(h.guardFake.sleepDisabled, disabled && !ours)
+            XCTAssertEqual(m.foreignSleepWarning != nil, disabled && !ours)
+            XCTAssertNil(m.session)
+            XCTAssertNil(m.scheduledDeadline)
+            XCTAssertNil(try h.store.loadSession())
+            XCTAssertEqual(try h.store.loadState() ?? .clean, .clean)
+            XCTAssertEqual(m.lastEndReason, .timer)
+            XCTAssertEqual(h.lidSleep.requests, ours ? [.init(sleepDisabled: false, lockHeld: false)] : [])
+        }
+    }
+
+    func testExpiryWhileStartArmsRollsBackItsProvisionalClaim() async throws {
+        for ours in [false, true] {
+            let h = Harness(now: Date(timeIntervalSince1970: 2_000_000_000.5))
+            defer { h.home.destroy() }
+            var before = RuntimeState()
+            before.sleepDisabledByUs = ours
+            try h.store.saveState(before)
+            h.guardFake.sleepDisabled = true
+            let gate = AsyncGate()
+            h.backstop.armGate = gate
+            let m = h.makeManager()
+
+            let start = Task { await m.tryStart(duration: 60) }
+            await gate.waitUntilStarted()
+            // session.json stores whole seconds. Its deadline comes first.
+            h.clock.advance(59.5)
+            await gate.open()
+            let started = await start.value
+
+            XCTAssertFalse(started)
+            XCTAssertNotNil(m.lastError, "the start was dropped without saying why")
+            XCTAssertNil(m.session)
+            XCTAssertNil(try h.store.loadSession())
+            XCTAssertEqual(try h.store.loadState(), before)
+            XCTAssertEqual(m.state, before)
+            XCTAssertEqual(h.guardFake.calls, [])
+            XCTAssertTrue(h.guardFake.sleepDisabled)
+        }
+    }
+
+    func testExpiryWhileReconcileArmsStillOwesSleepIfArmingFails() async throws {
+        let now = h.clock.now
+        try h.store.saveSession(Session(startedAt: now, endsAt: now.addingTimeInterval(60)))
+        h.clamshell.closed = true
+        let gate = AsyncGate()
+        h.backstop.armGate = gate
+        h.backstop.failArm = true
+        let m = h.makeManager()
+
+        let reconcile = Task { await m.reconcile() }
+        await gate.waitUntilStarted()
+        h.clock.advance(60)
+        await gate.open()
+        await reconcile.value
+
+        XCTAssertNotNil(m.lastError)
+        XCTAssertEqual(m.lastEndReason, .timer)
+        XCTAssertNil(try h.store.loadSession())
+        XCTAssertFalse(h.guardFake.sleepDisabled)
+        XCTAssertEqual(h.lidSleep.requests, [.init(sleepDisabled: false, lockHeld: false)])
+    }
+
+    func testExpiryDuringSleepDisableRestoresBeforeStartOrReconcileReturns() async throws {
+        for (recovering, fails) in [(false, false), (true, false), (false, true), (true, true)] {
+            let h = Harness(now: Date(timeIntervalSince1970: 2_000_000_000))
+            defer { h.home.destroy() }
+            if recovering {
+                try h.store.saveSession(Session(startedAt: h.clock.now, endsAt: h.clock.now.addingTimeInterval(60)))
+            }
+            h.clamshell.closed = true
+            let gate = AsyncGate()
+            h.guardFake.sleepGate = gate
+            if fails { h.guardFake.throwAfterEffect = ["disablesleep 1"] }
+            let m = h.makeManager()
+
+            let task = Task {
+                if recovering {
+                    await m.reconcile()
+                } else {
+                    let started = await m.tryStart(duration: 60)
+                    XCTAssertFalse(started)
+                }
+            }
+            await gate.waitUntilStarted()
+            h.clock.advance(60)
+            await gate.open()
+            await task.value
+
+            XCTAssertNil(m.session)
+            XCTAssertNil(m.scheduledDeadline)
+            XCTAssertNil(try h.store.loadSession())
+            XCTAssertEqual(try h.store.loadState(), .clean)
+            XCTAssertFalse(h.guardFake.sleepDisabled)
+            XCTAssertEqual(m.lastError != nil, fails)
+            XCTAssertEqual(h.guardFake.calls.filter { $0.hasPrefix("disablesleep") }, ["disablesleep 1", "disablesleep 0"])
+            XCTAssertEqual(h.notifier.posts.last?.body, "Time is up. Sleep is back to normal.")
+            XCTAssertEqual(h.lidSleep.requests, [.init(sleepDisabled: false, lockHeld: false)])
+        }
+    }
+
+    func testExpiryDuringFailedStartLeavesCleanupToTheQueuedQuit() async throws {
+        let gate = AsyncGate()
+        h.guardFake.sleepGate = gate
+        h.guardFake.throwAfterEffect = ["disablesleep 1"]
+        h.clamshell.closed = true
+        let m = h.makeManager()
+
+        let start = Task { await m.tryStart(duration: 60) }
+        await gate.waitUntilStarted()
+        let quit = await runUntilSuspended { await m.end(reason: .quit) }
+        h.clock.advance(60)
+        await gate.open()
+        let started = await start.value
+        let outcome = await quit.value
+
+        XCTAssertFalse(started)
+        XCTAssertEqual(outcome, .restored)
+        XCTAssertNotNil(m.lastError)
+        XCTAssertEqual(h.guardFake.calls, ["disablesleep 1", "disablesleep 0"])
+        XCTAssertFalse(h.guardFake.sleepDisabled)
+        XCTAssertNil(try h.store.loadSession())
+        XCTAssertEqual(try h.store.loadState(), .clean)
+        XCTAssertEqual(h.notifier.posts.count, 1)
+        XCTAssertTrue(h.lidSleep.requests.isEmpty, "Quit owes no closed-lid sleep")
+    }
+
+    func testExpiryOfProposedExtensionWhileArmingEndsTheSession() async throws {
+        h.clock.now = Date(timeIntervalSince1970: 2_000_000_000)
+        let m = h.makeManager()
+        await m.start(duration: 60)
+        let gate = AsyncGate()
+        h.backstop.armGate = gate
+        h.clamshell.closed = true
+
+        let extend = Task { await m.tryExtend(by: 60) }
+        await gate.waitUntilStarted()
+        let start = await runUntilSuspended { await m.tryStart(duration: 600) }
+        h.clock.advance(120)
+        await gate.open()
+        let extended = await extend.value
+        let started = await start.value
+
+        XCTAssertFalse(extended)
+        XCTAssertFalse(started, "a start queued before the timer end must not cancel the sleep it owes")
+        XCTAssertNil(m.session)
+        XCTAssertNil(try h.store.loadSession())
+        XCTAssertEqual(try h.store.loadState(), .clean)
+        XCTAssertFalse(h.guardFake.sleepDisabled)
+        XCTAssertEqual(m.lastEndReason, .timer)
+        XCTAssertEqual(h.lidSleep.requests, [.init(sleepDisabled: false, lockHeld: false)])
+    }
+
     /// Reconcile's final pmset check is answered late, after a new session
     /// started. It must not clear that session's sleep guard. The stale bit
     /// had no journal claim, so it is reported as someone else's before the
