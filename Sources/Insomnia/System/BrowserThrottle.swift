@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 
 /// Spec section 5: Chromium browsers throttle occluded windows unless
@@ -68,17 +69,187 @@ enum ChromiumFlags {
     }
 
     /// True when both required flags are present as their own arguments.
-    static func hasBothFlags(args: String) -> Bool {
-        let tokens = Set(tokenize(args).map { $0.split(separator: "=", maxSplits: 1).first.map(String.init) ?? $0 })
+    static func hasBothFlags(argv: [String]) -> Bool {
+        let tokens = Set(argv.map { $0.split(separator: "=", maxSplits: 1).first.map(String.init) ?? $0 })
         return required.allSatisfy { tokens.contains($0) }
+    }
+
+    /// True when both required flags are present as their own arguments.
+    static func hasBothFlags(args: String) -> Bool {
+        hasBothFlags(argv: tokenize(args))
+    }
+
+    /// Arguments worth carrying over on relaunch so the same profile opens.
+    static func preservedArgs(argv: [String]) -> [String] {
+        argv.dropFirst().filter {
+            $0.hasPrefix("--user-data-dir=") || $0.hasPrefix("--profile-directory=")
+        }
     }
 
     /// Arguments worth carrying over on relaunch so the same profile opens.
     static func preservedArgs(args: String) -> [String] {
-        tokenize(args).dropFirst().filter {
-            $0.hasPrefix("--user-data-dir=") || $0.hasPrefix("--profile-directory=")
+        preservedArgs(argv: tokenize(args))
+    }
+}
+
+/// Pure `KERN_PROCARGS2` parser and Darwin `sysctl` reader.
+///
+/// Reads exact NUL-delimited `argv[0..<argc]` directly from the kernel without
+/// spawning `/bin/ps`, preserving spaces and quotes inside arguments.
+enum ProcArgs {
+    /// Initial buffer for the single-syscall fast path. Most browser argument
+    /// blocks fit in 16 KiB; larger blocks grow up to `maxBufferSize`.
+    static let defaultInitialBufferSize = 16 * 1024
+    /// Hard sanity cap so an anomalous `KERN_ARGMAX` cannot allocate unbounded memory.
+    static let hardMaxBufferSize = 4 * 1024 * 1024
+    /// Extra bytes beyond `KERN_ARGMAX` for the 4-byte `argc` prefix. XNU's
+    /// `KERN_PROCARGS2` rejects buffers larger than `KERN_ARGMAX + sizeof(Int32)`
+    /// with `EINVAL`.
+    private static let argMaxHeadroom = MemoryLayout<Int32>.size
+    /// Minimum buffer size that avoids `EINVAL` from XNU `KERN_PROCARGS2`.
+    private static let minimumBufferSize = 16
+
+    /// Queried once via `CTL_KERN, KERN_ARGMAX`, clamped to a hard sanity cap.
+    static let maxBufferSize: Int = {
+        var mib: [Int32] = [CTL_KERN, KERN_ARGMAX]
+        var argMax: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        let rawMax: Int
+        if sysctl(&mib, UInt32(mib.count), &argMax, &size, nil, 0) == 0,
+           size == MemoryLayout<Int32>.size,
+           argMax > 0
+        {
+            rawMax = Int(argMax) + argMaxHeadroom
+        } else {
+            rawMax = 1024 * 1024 + argMaxHeadroom
+        }
+        return min(max(rawMax, defaultInitialBufferSize), hardMaxBufferSize)
+    }()
+
+    /// Reads `argv[0..<argc]` for `pid` via `sysctl([CTL_KERN, KERN_PROCARGS2, pid])`.
+    /// Returns `nil` when `sysctl` fails (`EPERM`, `EINVAL`, `ESRCH`, or `ENOMEM`
+    /// past the buffer cap) or when the buffer cannot be parsed cleanly.
+    static func read(
+        pid: Int32,
+        initialBufferSize: Int = defaultInitialBufferSize,
+        maxBufferSize: Int = maxBufferSize
+    ) -> [String]? {
+        guard pid > 0 else { return nil }
+        let limit = min(max(maxBufferSize, minimumBufferSize), Self.maxBufferSize)
+        var capacity = min(max(initialBufferSize, minimumBufferSize), limit)
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+
+        while true {
+            let buffer = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: capacity)
+            defer { buffer.deallocate() }
+            guard let base = buffer.baseAddress else { return nil }
+
+            var size = capacity
+            errno = 0
+            let status = sysctl(&mib, UInt32(mib.count), base, &size, nil, 0)
+
+            if status == 0 {
+                // On XNU, `KERN_PROCARGS2` can return 0 with `size == capacity`
+                // and a truncated or zeroed payload instead of `ENOMEM`. Only
+                // accept the buffer when `size < capacity` or at `limit`.
+                if size < capacity {
+                    guard size > 0 else { return nil }
+                    return parse(UnsafeBufferPointer(start: base, count: size))
+                }
+                if capacity >= limit {
+                    guard size <= capacity else { return nil }
+                    return parse(UnsafeBufferPointer(start: base, count: size))
+                }
+            } else if errno != ENOMEM || capacity >= limit {
+                return nil
+            }
+
+            var probedSize = 0
+            let nextCapacity: Int
+            if sysctl(&mib, UInt32(mib.count), nil, &probedSize, nil, 0) == 0,
+               probedSize >= capacity
+            {
+                let withHeadroom = probedSize <= limit - 1024 ? probedSize + 1024 : limit
+                nextCapacity = min(withHeadroom, limit)
+            } else {
+                nextCapacity = capacity <= limit / 2 ? capacity * 2 : limit
+            }
+            guard nextCapacity > capacity else { return nil }
+            capacity = nextCapacity
         }
     }
+
+    /// Parses a `KERN_PROCARGS2` byte array into `argv[0..<argc]`.
+    static func parse(_ bytes: [UInt8]) -> [String]? {
+        bytes.withUnsafeBufferPointer(parse)
+    }
+
+    /// Parses a `KERN_PROCARGS2` byte buffer into `argv[0..<argc]`.
+    ///
+    /// Kernel layout:
+    ///   [4-byte little-endian Int32 argc]
+    ///   [exec_path bytes][0x00][optional 0x00 alignment padding...]
+    ///   [argv[0]][0x00][argv[1]][0x00]...[argv[argc - 1]][0x00]
+    ///   [envp...][applev...]
+    ///
+    /// Rejects `argc <= 0`, `argc` larger than the remaining bytes, empty or
+    /// unterminated `exec_path`, truncated `argv`, and invalid UTF-8 in `argv`.
+    /// Never reads past `argv[argc - 1]` into `envp`.
+    static func parse(_ bytes: UnsafeBufferPointer<UInt8>) -> [String]? {
+        let count = bytes.count
+        let headerSize = MemoryLayout<Int32>.size
+        guard count > headerSize else { return nil }
+
+        let rawArgc = UInt32(bytes[0])
+            | (UInt32(bytes[1]) << 8)
+            | (UInt32(bytes[2]) << 16)
+            | (UInt32(bytes[3]) << 24)
+        let argc = Int(Int32(bitPattern: rawArgc))
+        guard argc > 0, argc <= count - headerSize - 1 else { return nil }
+
+        // Scan past `exec_path` to its terminating NUL.
+        var cursor = headerSize
+        while cursor < count, bytes[cursor] != 0 {
+            cursor += 1
+        }
+        guard cursor > headerSize, cursor < count else { return nil }
+
+        // Skip all NUL alignment padding bytes between `exec_path` and `argv[0]`.
+        while cursor < count, bytes[cursor] == 0 {
+            cursor += 1
+        }
+        guard cursor < count else { return nil }
+
+        // Every remaining argument needs at least its terminating NUL byte.
+        guard argc <= count - cursor else { return nil }
+
+        var argv: [String] = []
+        argv.reserveCapacity(argc)
+
+        // Read exactly `argc` NUL-terminated UTF-8 strings without collapsing
+        // consecutive NUL bytes inside `argv`, so empty arguments `""` survive.
+        for _ in 0..<argc {
+            guard cursor < count else { return nil }
+            let start = cursor
+            while cursor < count, bytes[cursor] != 0 {
+                cursor += 1
+            }
+            guard cursor < count else { return nil }
+            guard let arg = String(validating: bytes[start..<cursor], as: UTF8.self) else {
+                return nil
+            }
+            argv.append(arg)
+            cursor += 1
+        }
+
+        return argv
+    }
+}
+
+struct BrowserCandidate: Sendable, Equatable {
+    let bundleId: String
+    let name: String
+    let pid: Int32
 }
 
 struct BrowserStatus: Sendable, Equatable {
@@ -324,6 +495,7 @@ enum RelaunchOutcome: Equatable, Sendable {
 @MainActor
 final class BrowserThrottle {
     typealias ArgsReader = @Sendable (_ pid: Int32) async throws -> String
+    typealias ProcArgsReader = @Sendable (_ pid: Int32) -> [String]?
 
     /// How long a browser gets to quit before the relaunch gives up.
     nonisolated static let quitTimeout: TimeInterval = 10
@@ -337,10 +509,23 @@ final class BrowserThrottle {
         statuses.filter { !$0.unthrottled }.map { ThrottledBrowser(bundleId: $0.bundleId, name: $0.name) }
     }
 
+    private let readProcArgs: ProcArgsReader?
     private let readArgs: ArgsReader
     private let processes: any BrowserProcessControlling
 
-    init(readArgs: ArgsReader? = nil, processes: (any BrowserProcessControlling)? = nil) {
+    init(
+        readArgs: ArgsReader? = nil,
+        processes: (any BrowserProcessControlling)? = nil,
+        readProcArgs: ProcArgsReader? = nil
+    ) {
+        if let readProcArgs {
+            self.readProcArgs = readProcArgs
+        } else if readArgs == nil {
+            self.readProcArgs = BrowserThrottle.procArgs
+        } else {
+            // An injected string reader controls argument reading directly.
+            self.readProcArgs = nil
+        }
         self.readArgs = readArgs ?? BrowserThrottle.psArgs
         self.processes = processes ?? WorkspaceBrowserProcesses()
     }
@@ -348,19 +533,74 @@ final class BrowserThrottle {
     /// Inspect every running Chromium browser's main process.
     @discardableResult
     func scan(config: Config) async -> [BrowserStatus] {
-        let ids = ChromiumFlags.chromiumBundleIds(config: config)
-        var out: [BrowserStatus] = []
-        for app in NSWorkspace.shared.runningApplications {
-            guard let id = app.bundleIdentifier, ids.contains(id) else { continue }
-            let pid = app.processIdentifier
-            let name = app.localizedName ?? id
-            do {
-                let args = try await readArgs(pid)
-                out.append(BrowserStatus(bundleId: id, name: name, pid: pid, unthrottled: ChromiumFlags.hasBothFlags(args: args)))
-            } catch {
-                Log.error("browser throttle: could not read args of \(name): \(error.localizedDescription)")
+        let ids = Set(ChromiumFlags.chromiumBundleIds(config: config))
+        let candidates = NSWorkspace.shared.runningApplications.compactMap { app -> BrowserCandidate? in
+            guard let id = app.bundleIdentifier, ids.contains(id) else { return nil }
+            return BrowserCandidate(bundleId: id, name: app.localizedName ?? id, pid: app.processIdentifier)
+        }
+        return await scan(candidates: candidates)
+    }
+
+    /// Inspect a specific list of candidate browser processes, preserving their
+    /// original order. Uses `KERN_PROCARGS2` first and runs any `/bin/ps`
+    /// fallbacks concurrently.
+    @discardableResult
+    func scan(candidates: [BrowserCandidate]) async -> [BrowserStatus] {
+        var resolved = [Bool?](repeating: nil, count: candidates.count)
+        var fallbackIndices: [Int] = []
+
+        if let readProcArgs {
+            for (index, candidate) in candidates.enumerated() {
+                if let argv = readProcArgs(candidate.pid), !argv.isEmpty {
+                    resolved[index] = ChromiumFlags.hasBothFlags(argv: argv)
+                } else {
+                    fallbackIndices.append(index)
+                }
+            }
+        } else {
+            fallbackIndices = Array(candidates.indices)
+        }
+
+        var fallbackErrors: [Int: any Error] = [:]
+        if !fallbackIndices.isEmpty {
+            let reader = readArgs
+            await withTaskGroup(of: (Int, Result<String, any Error>).self) { group in
+                for index in fallbackIndices {
+                    let pid = candidates[index].pid
+                    group.addTask {
+                        do {
+                            return (index, .success(try await reader(pid)))
+                        } catch {
+                            return (index, .failure(error))
+                        }
+                    }
+                }
+                for await (index, result) in group {
+                    switch result {
+                    case let .success(args):
+                        resolved[index] = ChromiumFlags.hasBothFlags(args: args)
+                    case let .failure(error):
+                        fallbackErrors[index] = error
+                    }
+                }
             }
         }
+
+        var out: [BrowserStatus] = []
+        out.reserveCapacity(candidates.count)
+        for (index, candidate) in candidates.enumerated() {
+            if let unthrottled = resolved[index] {
+                out.append(BrowserStatus(
+                    bundleId: candidate.bundleId,
+                    name: candidate.name,
+                    pid: candidate.pid,
+                    unthrottled: unthrottled
+                ))
+            } else if let error = fallbackErrors[index] {
+                Log.error("browser throttle: could not read args of \(candidate.name): \(error.localizedDescription)")
+            }
+        }
+
         statuses = out
         if !throttledBrowsers.isEmpty {
             Log.info("throttled browsers: \(throttledBrowsers.map(\.name).joined(separator: ", "))")
@@ -372,18 +612,18 @@ final class BrowserThrottle {
     /// exit, and only then launch it with both flags and the profile
     /// arguments it had. The arguments are read first: a browser whose
     /// arguments cannot be read is not quit, since a relaunch without them
-    /// could open another profile. `ps` is given a pid, so the read counts
-    /// only if the kernel's start time for that pid was read before it and
-    /// matches after it; a main process that exits during the read, or
-    /// whose start time cannot be read, counts as unreadable too, since
-    /// the pid may have named another process. The quit goes to the
-    /// instances the list returned, not to their pids. After the wait the
-    /// running list is read again, and an instance still there (the waiter
-    /// timed out, or one appeared meanwhile) means nothing is launched.
-    /// `open` returning 0 is not the end either: the running list is
-    /// polled for up to `startTimeout`, and a browser that has not appeared
-    /// by then is reported, so the user is not left without a browser and
-    /// without a word.
+    /// could open another profile. Both `KERN_PROCARGS2` and the `/bin/ps`
+    /// fallback read by pid, so the read counts only if the kernel's start
+    /// time for that pid was read before it and matches after it; a main
+    /// process that exits during the read, or whose start time cannot be
+    /// read, counts as unreadable too, since the pid may have named another
+    /// process. The quit goes to the instances the list returned, not to
+    /// their pids. After the wait the running list is read again, and an
+    /// instance still there (the waiter timed out, or one appeared
+    /// meanwhile) means nothing is launched. `open` returning 0 is not the
+    /// end either: the running list is polled for up to `startTimeout`, and
+    /// a browser that has not appeared by then is reported, so the user is
+    /// not left without a browser and without a word.
     func relaunchUnthrottled(bundleId: String) async -> RelaunchOutcome {
         let instances = processes.runningInstances(bundleId: bundleId)
         guard let main = instances.first else {
@@ -395,14 +635,20 @@ final class BrowserThrottle {
             guard main.identity != nil else {
                 throw BrowserProcessError(detail: "the start time of pid \(main.pid) could not be read to check them")
             }
-            let args = try await readArgs(main.pid)
-            guard !args.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw BrowserProcessError(detail: "ps printed nothing for pid \(main.pid)")
+            let argv: [String]
+            if let procArgs = readProcArgs?(main.pid), !procArgs.isEmpty {
+                argv = procArgs
+            } else {
+                let args = try await readArgs(main.pid)
+                guard !args.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw BrowserProcessError(detail: "ps printed nothing for pid \(main.pid)")
+                }
+                argv = ChromiumFlags.tokenize(args)
             }
             guard processes.isRunning(main) else {
                 throw BrowserProcessError(detail: "pid \(main.pid) exited while they were read, or could not be checked")
             }
-            extra = ChromiumFlags.preservedArgs(args: args)
+            extra = ChromiumFlags.preservedArgs(argv: argv)
         } catch {
             Log.error("relaunch: could not read args of \(bundleId) (pid \(main.pid)): \(error.localizedDescription); not quitting")
             return .argumentsUnreadable(error.localizedDescription)
@@ -432,6 +678,10 @@ final class BrowserThrottle {
         }
         Log.info("relaunched \(bundleId) unthrottled")
         return .relaunched
+    }
+
+    static let procArgs: ProcArgsReader = { pid in
+        ProcArgs.read(pid: pid)
     }
 
     static let psArgs: ArgsReader = { pid in
