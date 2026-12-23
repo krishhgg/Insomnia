@@ -847,6 +847,8 @@ final class NetworkFailover {
     private var outage = 0
     /// Path/timer work spawned by the driver, cancelled by `stop()`.
     private var inflight: [UUID: Task<Void, Never>] = [:]
+    /// In-flight hotspot join tasks, cancelled by Wi-Fi recovery and `stop()`.
+    private var activeJoinTasks: [UUID: Task<Bool, any Error>] = [:]
 
     init(
         paths: Paths,
@@ -880,7 +882,7 @@ final class NetworkFailover {
         let id = ObjectIdentifier(m)
         m.pathUpdateHandler = { [weak self] path in
             let satisfied = path.status == .satisfied
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 // An update queued before stop() must not revive the driver.
                 guard let self, let current = self.monitor, ObjectIdentifier(current) == id else { return }
                 self.handlePath(satisfied: satisfied)
@@ -895,6 +897,7 @@ final class NetworkFailover {
         monitor?.cancel()
         monitor = nil
         cancelTimer()
+        cancelActiveJoins()
         for task in inflight.values { task.cancel() }
         inflight.removeAll()
         epoch += 1
@@ -910,6 +913,7 @@ final class NetworkFailover {
     /// so the menu line goes, and forget the notifications of every other
     /// hotspot, so a problem that comes back is notified afresh.
     func passwordChanged(_ change: HotspotPasswordChange, configuredSSID: String) {
+        hotspotJoiner.syncConfiguredSSID(HotspotSSID.normalized(configuredSSID))
         if passwordReport?.stands(after: change, configuredSSID: configuredSSID) != true {
             passwordReport = nil
         }
@@ -949,7 +953,32 @@ final class NetworkFailover {
     /// What the NWPathMonitor calls. Internal so tests can exercise the
     /// driver-owned task without a monitor.
     func handlePath(satisfied: Bool) {
-        track { [weak self] in await self?.process(satisfied: satisfied) }
+        // Apply both path transitions synchronously on the main queue so path
+        // updates never reorder (e.g. a duplicate unsatisfied queued behind a
+        // recovery) and active/queued joins cancel immediately on recovery.
+        // Only the async recovery side effects are deferred inside `track`.
+        let now = clock()
+        let outputs = satisfied ? machine.pathSatisfied(at: now) : machine.pathUnsatisfied(at: now)
+        if outputs.isEmpty { return }
+        if !satisfied { Log.info("wifi path unsatisfied") }
+        let epoch = self.epoch
+        for o in outputs {
+            switch o {
+            case let .scheduleRetry(after):
+                schedule(after: after)
+            case .joinHotspot:
+                break
+            case let .recovered(start, gap):
+                self.outage += 1
+                cancelTimer()
+                cancelActiveJoins()
+                notifiedThisOutage = []
+                track { [weak self] in
+                    guard let self, !Task.isCancelled, self.epoch == epoch else { return }
+                    await self.recovered(start: start, gap: gap)
+                }
+            }
+        }
     }
 
     /// Feed one path update through the machine and apply its outputs.
@@ -985,13 +1014,15 @@ final class NetworkFailover {
     @discardableResult
     func fireTimer() -> Task<Void, Never> {
         retryTimer = nil
-        let outputs = machine.timerFired(at: clock())
-        return track { [weak self] in await self?.apply(outputs) }
-    }
-
-    private func apply(_ outputs: [FailoverMachine.Output]) async {
         let epoch = self.epoch
         let outage = self.outage
+        let outputs = machine.timerFired(at: clock())
+        return track { [weak self] in await self?.apply(outputs, epoch: epoch, outage: outage) }
+    }
+
+    private func apply(_ outputs: [FailoverMachine.Output], epoch: Int? = nil, outage: Int? = nil) async {
+        let epoch = epoch ?? self.epoch
+        let outage = outage ?? self.outage
         for o in outputs {
             // A join or recovery above may have been awaited across stop():
             // the machine is reset by then, so the remaining outputs (a retry
@@ -1014,6 +1045,7 @@ final class NetworkFailover {
             case let .recovered(start, gap):
                 self.outage += 1
                 cancelTimer()
+                cancelActiveJoins()
                 notifiedThisOutage = []
                 await recovered(start: start, gap: gap)
             }
@@ -1040,9 +1072,15 @@ final class NetworkFailover {
         generation += 1
     }
 
+    private func cancelActiveJoins() {
+        for task in activeJoinTasks.values { task.cancel() }
+        activeJoinTasks.removeAll()
+    }
+
     func joinHotspot() async {
         let config = configProvider()
         let ssid = HotspotSSID.normalized(config.hotspotSSID)
+        hotspotJoiner.syncConfiguredSSID(ssid)
         guard !ssid.isEmpty else {
             Log.info("hotspot join skipped: no hotspotSSID configured")
             return
@@ -1064,7 +1102,7 @@ final class NetworkFailover {
         } catch {
             read = .failure(error)
         }
-        guard !Task.isCancelled, self.epoch == epoch else {
+        guard self.epoch == epoch else {
             Log.info("hotspot join dropped: the session ended during the keychain read")
             return
         }
@@ -1072,10 +1110,16 @@ final class NetworkFailover {
             Log.info("hotspot join dropped: Wi-Fi recovered during the keychain read")
             return
         }
+        guard !Task.isCancelled else {
+            Log.info("hotspot join dropped: cancelled during the keychain read")
+            return
+        }
         // Settings may have changed the hotspot meanwhile. The answer, a
         // password or a problem, is about the old one; the retry timer
         // stays, and the next tick reads the hotspot configured then.
-        guard HotspotSSID.normalized(configProvider().hotspotSSID) == ssid else {
+        let currentSSID = HotspotSSID.normalized(configProvider().hotspotSSID)
+        hotspotJoiner.syncConfiguredSSID(currentSSID)
+        guard currentSSID.utf8.elementsEqual(ssid.utf8) else {
             Log.info("hotspot join dropped: the hotspot SSID changed during the keychain read")
             return
         }
@@ -1095,11 +1139,21 @@ final class NetworkFailover {
             return
         }
         Log.info("joining hotspot \(ssid) on \(iface) (attempt \(machine.joins))")
+        let joinID = UUID()
+        let joinTask = hotspotJoiner.startJoin(ssid: ssid, password: password, interfaceName: iface)
+        activeJoinTasks[joinID] = joinTask
+        defer { activeJoinTasks[joinID] = nil }
         do {
-            let joined = try await hotspotJoiner.join(ssid: ssid, password: password, interfaceName: iface)
-            if !joined {
+            let joined = try await withTaskCancellationHandler {
+                try await joinTask.value
+            } onCancel: {
+                joinTask.cancel()
+            }
+            if !joined, self.epoch == epoch, self.outage == outage {
                 Log.error("CoreWLAN scan found no network for hotspot \(ssid); retrying with backoff")
             }
+        } catch is CancellationError {
+            Log.info("hotspot join cancelled for \(ssid)")
         } catch {
             Log.error("CoreWLAN hotspot join failed: \(error.localizedDescription)")
         }
