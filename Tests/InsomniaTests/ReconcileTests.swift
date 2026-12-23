@@ -1,3 +1,4 @@
+import Observation
 import XCTest
 @testable import Insomnia
 
@@ -128,7 +129,7 @@ final class ReconcileTests: XCTestCase {
         let outcome = try await quitDuringReconcile(at: gate, fails: false)
 
         XCTAssertEqual(outcome, .restored)
-        XCTAssertTrue(h.guardFake.calls.isEmpty)
+        XCTAssertEqual(h.guardFake.calls, ["pmset -g"])
         XCTAssertEqual(try h.store.loadState(), .clean)
         XCTAssertEqual(h.notifier.posts.map(\.body), ["Insomnia quit. Sleep is back to normal."])
     }
@@ -181,7 +182,7 @@ final class ReconcileTests: XCTestCase {
             let outcome = try await quitDuringReconcile(at: gate, reason: reason, elapsed: 60, fails: armFails || sleepFails)
 
             XCTAssertEqual(outcome, .restored)
-            XCTAssertEqual(h.guardFake.calls, armFails ? [] : ["disablesleep 1", "disablesleep 0"])
+            XCTAssertEqual(h.guardFake.calls, armFails ? ["pmset -g"] : ["disablesleep 1", "disablesleep 0"])
             XCTAssertFalse(h.guardFake.sleepDisabled)
             XCTAssertEqual(try h.store.loadState() ?? .clean, .clean)
             XCTAssertEqual(h.notifier.posts.count, 1)
@@ -208,9 +209,76 @@ final class ReconcileTests: XCTestCase {
             let outcome = try await quitDuringReconcile(at: gate, reason: reason, fails: false)
 
             XCTAssertEqual(outcome, .restored)
-            XCTAssertEqual(h.guardFake.calls, claimed ? ["disablesleep 0"] : [])
+            XCTAssertEqual(h.guardFake.calls, claimed ? ["disablesleep 0"] : ["pmset -g"])
             XCTAssertFalse(h.guardFake.sleepDisabled)
             XCTAssertEqual(try h.store.loadState() ?? .clean, .clean)
+            XCTAssertEqual(h.notifier.posts.count, 1)
+        }
+    }
+
+    /// Something else disabled sleep, and the journal has no claim. The
+    /// queued end leaves that alone, so recovery has to report it, also when
+    /// arming fails or the deadline passes meanwhile.
+    func testAnEndDuringAResumeReportsSleepDisabledBySomethingElse() async throws {
+        for (reason, elapsed, armFails) in [(EndReason.quit, 0.0, false), (.user, 0, false), (.quit, 60, false), (.quit, 0, true), (.user, 60, true)] {
+            h.home.destroy()
+            h = Harness(now: Date(timeIntervalSince1970: 2_000_000_000))
+            h.guardFake.sleepDisabled = true
+            try h.store.saveSession(Session(startedAt: h.clock.now, endsAt: h.clock.now.addingTimeInterval(60)))
+            let gate = AsyncGate()
+            h.backstop.armGate = gate
+            h.backstop.failArm = armFails
+            let m = h.makeManager()
+            let reconcile = Task { await m.reconcile() }
+            await gate.waitUntilStarted()
+            let end = await runUntilSuspended { await m.end(reason: reason) }
+            h.clock.advance(elapsed)
+            await gate.open()
+            await reconcile.value
+            let outcome = await end.value
+
+            XCTAssertEqual(outcome, .restored)
+            XCTAssertEqual(h.guardFake.calls, ["pmset -g"])
+            XCTAssertTrue(h.guardFake.sleepDisabled)
+            XCTAssertEqual(m.foreignSleepWarning, SessionManager.foreignSleepLine)
+            XCTAssertEqual(h.notifier.posts.filter { $0.title == SessionManager.foreignSleepTitle }.count, 1)
+        }
+    }
+
+    /// Quit arrives while recovery disables sleep, and that works. The
+    /// battery is below the end floor. The floor check that starts with the
+    /// services must not end the session a second time or hold back the Quit.
+    func testQuitDuringASuccessfulDisableIsNotJoinedByAFloorEnd() async throws {
+        for quits in [false, true] {
+            h.home.destroy()
+            h = Harness(now: Date(timeIntervalSince1970: 2_000_000_000))
+            h.clamshell.closed = true
+            try h.store.saveSession(Session(startedAt: h.clock.now, endsAt: h.clock.now.addingTimeInterval(60)))
+            let gate = AsyncGate()
+            h.guardFake.sleepGate = gate
+            let m = h.makeManager()
+            let floors = FloorRuleDriver(manager: m, notifier: h.notifier)
+            // The countdown starts in the same step as the services.
+            let floorRuns = Locked<[Task<Void, Never>]>([])
+            withObservationTracking { _ = m.remainingText } onChange: {
+                floorRuns.value.append(Task { @MainActor in
+                    await floors.run(battery: .percent(3), isCharging: false, thermal: .nominal, lidClosed: true)
+                })
+            }
+            let reconcile = Task { await m.reconcile() }
+            await gate.waitUntilStarted()
+            let quit = quits ? await runUntilSuspended { await m.end(reason: .quit) } : nil
+            await gate.open()
+            await reconcile.value
+            if let quit {
+                let outcome = await quit.value
+                XCTAssertTrue(m.letsQuitGo(after: outcome))
+            }
+            for run in floorRuns.value { await run.value }
+
+            XCTAssertEqual(m.lastEndReason, quits ? .quit : .batteryFloor)
+            XCTAssertEqual(h.guardFake.calls, ["disablesleep 1", "disablesleep 0"])
+            XCTAssertEqual(h.lidSleep.requests.count, quits ? 0 : 1)
             XCTAssertEqual(h.notifier.posts.count, 1)
         }
     }

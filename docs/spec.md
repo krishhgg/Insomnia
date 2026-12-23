@@ -1082,7 +1082,9 @@ Reconcile runs at every Insomnia launch:
    closed lid is owed, and sleep is not disabled if it wasn't already. An end
    asked for meanwhile runs right after and owes what its own reason owes.
    That end alone restores and notifies. Recovery stops for it before
-   disabling sleep, or if any step failed.
+   disabling sleep, before starting the observers, or if any step failed. If
+   it stops with no claim in the journal, it still makes step 3's check, so
+   sleep that something else disabled is reported.
 3. `pmset -g` reports `SleepDisabled 1` with no session and no journal
    entry → leave it. Step 1 has already undone a disable Insomnia journaled,
    so this one was set by something else (a hand-run `pmset`, another tool)

@@ -3117,8 +3117,20 @@ final class SessionManager {
     private func endAfterFailedResume() async {
         // An end queued behind reconcile owns the restore and its notification.
         // Leave the session in place so that end records its own reason.
-        guard endsRunning == 0 else { return }
+        guard endsRunning == 0 else { return await reportSleepDisabledWithoutAClaim() }
         _ = await performEnd(reason: .recoveryUnavailable)
+    }
+
+    /// Recovery stops for an end queued behind it. That end undoes only what
+    /// the journal claims, so with no claim nothing else would report sleep
+    /// that something other than Insomnia disabled.
+    private func reportSleepDisabledWithoutAClaim() async {
+        guard !state.sleepDisabledByUs else { return }
+        do {
+            if try await sleepGuard.isSleepDisabled() { reportForeignSleepDisable() }
+        } catch {
+            Log.error("reconcile: sleep check failed: \(error.localizedDescription)")
+        }
     }
 
     private func performReconcile() async {
@@ -3167,7 +3179,7 @@ final class SessionManager {
             if s.isExpired(at: clock()) { break resume }
             // The end queued behind reconcile owns the restore. Disabling
             // sleep first would make a Quit wait for that command too.
-            if endsRunning > 0 { return }
+            if endsRunning > 0 { return await reportSleepDisabledWithoutAClaim() }
             if !state.sleepDisabledByUs {
                 do {
                     try journal { $0.sleepDisabledByUs = true }
@@ -3198,6 +3210,9 @@ final class SessionManager {
                 return
             }
             if s.isExpired(at: clock()) { break resume }
+            // An end queued during that command undoes it. Starting the
+            // services here could queue a floor's end beside it.
+            if endsRunning > 0 { return }
             Log.info("reconcile: session valid until \(iso(s.endsAt))")
             if !state.lowPowerSetByUs, state.displayRestoredUnderLowPower != nil {
                 dropDisplayWrite(reason: "the mode is not ours")
@@ -3232,7 +3247,7 @@ final class SessionManager {
         let owesEnd = keptSessionFile != nil ? state.isDirty : state.isDirty(leavingOutAudioOf: savedOutputs)
         if onDisk != nil {
             // An end requested during the resume is already queued behind it.
-            if session != nil, endsRunning > 0 { return }
+            if session != nil, endsRunning > 0 { return await reportSleepDisabledWithoutAClaim() }
             Log.info("reconcile: session expired, restoring")
             // An already expired file owes sleep too, but it never became
             // active in this process, so leave queued starts alone.
