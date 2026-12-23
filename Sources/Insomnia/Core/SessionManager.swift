@@ -3846,6 +3846,7 @@ final class SessionManager {
     private static func endTitle(_ reason: EndReason, had: Bool) -> String {
         switch reason {
         case .backstop: "Sleep restored"
+        case .recoveryUnavailable: "Session ended"
         case .startFailed: "Session not started"
         default: had ? "Session ended" : "Session restored"
         }
@@ -3893,7 +3894,7 @@ final class SessionManager {
         case .backstop: outputsWaiting
             ? "A previous session left changes behind. Sleep is back to normal."
             : "A previous session left changes behind; everything has been undone."
-        case .recoveryUnavailable: "Insomnia could not arm its recovery agent for the session found on disk, so it ended the session. Sleep is back to normal."
+        case .recoveryUnavailable: "Insomnia could not resume your saved session. Your Mac may go to sleep."
         case .startFailed: "Insomnia could not disable sleep, so no session was started. Sleep is back to normal."
         }
     }
