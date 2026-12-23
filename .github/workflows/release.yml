@@ -112,10 +112,10 @@ jobs:
           printf 'channel=nightly\nbuild=true\ntag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
 
   build:
-    name: Test, build and package (macOS 26)
+    name: Test, build and package (macOS 27)
     needs: plan
     if: needs.plan.outputs.build == 'true'
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 60
     # Read-only: only the publishing jobs below may write.
     permissions:

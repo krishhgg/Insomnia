@@ -1,25 +1,13 @@
 # Mac mini CI
 
-The owner's Mac mini runs `.github/workflows/mac-mini.yml`: the release
-build and the whole `swift test` suite, in a macOS 27 VM with Xcode 27. Each
-job gets a fresh VM, and the VM is deleted when the job ends. The suite
-there includes `UIStatusTests`, `UIStartupTests` and `KeychainStoreTests`,
-which contributors and the maintainer skip on their own Macs.
+Pull requests and pushes use GitHub-hosted runners. The Mac mini workflow
+is optional and runs only by hand. When the mini is available, choose
+Actions > Mac mini > Run workflow and select a branch you have reviewed.
 
-It adds to the GitHub-hosted jobs in `ci.yml`; it doesn't replace them. It
-is not a required check. To make it one, add `Swift test (Mac mini, macOS 27
-VM)` to the main ruleset and to `CI_CHECKS` in
-`.github/scripts/merge-gate.sh`. The job already writes the "Tested merge"
-note that `merge-gate.sh check` reads for each entry there. Wait for a week
-of clean runs first. Once it is required, no pull request from a branch in
-this repository can merge while the mini is off.
-
-The job runs for pushes to `main`, manual runs, and pull requests from
-branches in this repository. A pull request from a fork skips it. To test a
-fork's change on the mini, land it through a branch here, as the integration
-pull requests do. GitHub counts a skipped job as passing a required check,
-but `merge-gate.sh check` doesn't: it fails any required job that didn't
-succeed.
+The job builds the release and runs the whole `swift test` suite in a fresh
+macOS 27 VM with Xcode 27. The suite includes `UIStatusTests`,
+`UIStartupTests` and `KeychainStoreTests`, which contributors and the
+maintainer skip on their own Macs. The runner deletes the VM after the job.
 
 ## How a job runs
 
@@ -51,10 +39,9 @@ credentials.
 
 ## What a job can reach
 
-A job runs a pull request's code. The job skips pull requests from forks,
-but a fork's pull request can edit the workflow file to drop that check, or
-add a workflow of its own that asks for this runner. GitHub gives such a job
-a read-only token and no secrets. Three fences cover the rest:
+A manual run executes code from the selected ref. A fork's pull request can
+also change a workflow to request this runner. GitHub gives such a job
+a read-only token and no secrets. Three safeguards apply.
 
 - **Approval.** Settings > Actions > General > "Approval for running fork
   pull request workflows from contributors" must be "Require approval for

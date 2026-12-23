@@ -25,22 +25,10 @@ concurrency:
 
 jobs:
   swift:
-    name: Swift test and release build (${{ matrix.label }})
-    # One job per macOS major release GitHub hosts, each on its image's
-    # default Xcode (no xcode-select). GitHub picks the point release and
-    # moves it forward, so the first step records the one each run used.
-    #   macos-26 (arm64): Xcode 26.6 default, 26.4.1 also installed.
-    #   xcode-27 (arm64, public preview): Xcode 27 on macOS 27.
-    # On 2026-10-11 these were macOS 26.6.2 (25G83) and 27.0.1 (26A434).
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - image: macos-26
-            label: macOS 26
-          - image: xcode-27
-            label: macOS 27
-    runs-on: ${{ matrix.image }}
+    name: Swift test and release build (macOS 27)
+    # GitHub's macos-latest still points to macOS 26. Keep this image in
+    # sync with the build job in release.yml.
+    runs-on: xcode-27
     # The test watchdog below allows 50 minutes for swift test, which builds
     # the tests and then runs them; the other 10 cover setup, the release
     # build and the lid simulation check.
@@ -72,14 +60,12 @@ jobs:
       - name: Print macOS and toolchain versions
         # Also written to the job summary, so each run names the macOS
         # build it tested without opening the log.
-        env:
-          LABEL: ${{ matrix.label }}
         run: |
           sw_vers
           xcodebuild -version
           swift --version
           {
-            echo "### $LABEL runner"
+            echo "### macOS 27 runner"
             echo
             echo "| | |"
             echo "|---|---|"
@@ -257,7 +243,7 @@ jobs:
 
   shellcheck:
     name: ShellCheck scripts
-    # ShellCheck is pinned, as in the macOS jobs, since each version finds
+    # ShellCheck is pinned, as in the macOS job, since each version finds
     # different things and .github/shellcheck-hidden.txt lists what one
     # version finds.
     runs-on: ubuntu-24.04
@@ -305,7 +291,7 @@ jobs:
         # ShellCheck picks its rules from that line: a pull request that
         # changed backstop.sh to #!/bin/ksh would be linted as ksh while the
         # LaunchAgent still runs it with /bin/bash, and the bash checks in
-        # the macOS jobs would no longer match how ./install.sh runs.
+        # the macOS job would no longer match how ./install.sh runs.
         # --shell=bash lints as bash whatever a file says.
         run: |
           shellcheck="$RUNNER_TEMP/shellcheck/shellcheck"
@@ -342,7 +328,7 @@ jobs:
           fi
 
       - name: Test the merge gate with bash 5
-        # The macOS jobs run these tests with /bin/bash 3.2; the workflow
+        # The macOS job runs these tests with /bin/bash 3.2; the workflow
         # that posts the merge-gate statuses runs on this runner's bash.
         run: bash .github/scripts/merge-gate-test.sh
 

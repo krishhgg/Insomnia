@@ -1,15 +1,18 @@
 # Contributing
 
-Insomnia is a native Swift macOS app. Build and run the Swift test suite on
-macOS 26 with an Xcode toolchain that supports the package's Swift 6.2 tools
-version. Pull requests should include regression tests for changed behavior
-and pass the build, test, and shell-script checks.
+Build Insomnia on macOS 26 or later with Xcode and Swift 6.2 or later.
+Pull requests should include regression tests for changed behavior and pass
+the build, test, and shell-script checks.
 
-CI runs on every pull request and push to main. The macOS job parses
-`scripts/*.sh` with `/bin/bash -n` under the system bash 3.2 and greps them
+CI runs on every pull request and push to main. CI and Release both use
+GitHub's `xcode-27` runner for macOS 27. The optional
+[Mac mini workflow](docs/mac-mini-ci.md) runs only on manual dispatch.
+
+The macOS CI job parses `scripts/*.sh` and `.github/scripts/*.sh`
+with `/bin/bash -n` under the system bash 3.2 and greps them
 for bash 4 builtins and expansions (`mapfile`, `declare -A`, `${x,,}`),
 because the LaunchAgent, install.sh and uninstall.sh run under 3.2 and
-ShellCheck on Linux does not catch those. It then runs `swift test` and
+ShellCheck on Linux does not catch those. Before `swift test`, the job
 builds the release with `-Xswiftc -warnings-as-errors`, so a compiler
 warning fails the build. Two Linux jobs run ShellCheck over `scripts/` and
 `.github/scripts/` and actionlint plus zizmor over `.github/workflows`. The
@@ -77,7 +80,7 @@ including a maintainer's fix or a merge of main, starts every check over.
 
 | Check | Passes when |
 |---|---|
-| Swift test and release build (macOS 26) and (macOS 27) | `swift test` and the release build pass on both hosted macOS versions |
+| Swift test and release build (macOS 27) | `swift test` and the release build pass on the hosted macOS 27 runner |
 | ShellCheck scripts, Lint workflows | ShellCheck, actionlint and zizmor find nothing |
 | merge-gate/codex-bot | the Codex bot reviewed the head and found nothing |
 | merge-gate/accepted | the owner added the `accepted` label |
