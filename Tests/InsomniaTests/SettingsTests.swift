@@ -58,31 +58,39 @@ final class SettingsTests: XCTestCase {
 
     /// An app Launch Services hasn't seen, such as one just unzipped, has
     /// no URL for its bundle ID until Choose… registers it, so its row
-    /// would be left out. Launch Services ignores apps in temporary
-    /// folders, so the stand-in sits next to the test bundle, and the test
-    /// unregisters it afterwards.
+    /// would be left out.
     func testChoosingAnAppLaunchServicesHasNotSeenListsIt() throws {
         let id = "test.insomnia.chosen.\(UUID().uuidString)"
-        let app = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
-            .appendingPathComponent("\(id).app")
-        defer {
+        // Launch Services ignores apps in temporary folders, including
+        // the build directory when SwiftPM builds under /tmp.
+        let fm = FileManager.default
+        let directory = fm.homeDirectoryForCurrentUser.appendingPathComponent(".\(id)")
+        try fm.createDirectory(
+            at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        addTeardownBlock { try fm.removeItem(at: directory) }
+
+        let app = directory.appendingPathComponent("\(id).app")
+        // Launch Services lists a bundle as an app only with an executable,
+        // here named after the bundle.
+        let executable = app.appendingPathComponent("Contents/MacOS/\(id)")
+        try fm.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: executable)
+        try PropertyListEncoder().encode(["CFBundleIdentifier": id])
+            .write(to: app.appendingPathComponent("Contents/Info.plist"))
+
+        // XCTest runs teardown blocks in reverse order, so unregister
+        // this app while its bundle still exists.
+        addTeardownBlock {
             let lsregister = Process()
             lsregister.executableURL = URL(
                 fileURLWithPath: "/System/Library/Frameworks/CoreServices.framework/Frameworks/"
                     + "LaunchServices.framework/Support/lsregister")
             lsregister.arguments = ["-u", app.path]
             let exit = ProcessExit(lsregister)
-            if (try? lsregister.run()) != nil { exit.wait() }
-            try? FileManager.default.removeItem(at: app)
+            try lsregister.run()
+            exit.wait()
+            XCTAssertEqual(lsregister.terminationStatus, 0)
         }
-        // Launch Services lists a bundle as an app only with an executable,
-        // here named after the bundle.
-        let executable = app.appendingPathComponent("Contents/MacOS/\(id)")
-        try FileManager.default.createDirectory(
-            at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: executable)
-        try PropertyListEncoder().encode(["CFBundleIdentifier": id])
-            .write(to: app.appendingPathComponent("Contents/Info.plist"))
 
         XCTAssertFalse(RunningApps.isInstalled(id))
         XCTAssertEqual(RunningApps.bundleID(ofAppAt: app), id)
