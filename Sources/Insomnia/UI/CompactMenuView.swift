@@ -20,6 +20,9 @@ final class CompactMenuModel {
     /// it again.
     var endCanBeRetried = false
     var isEditing = false
+    /// Whether the dropdown panel is ordered on screen, independent of key
+    /// window focus (pressing the Compact icon resigns key before dismissal).
+    var isVisible = false
     var isPresented = false
     private(set) var presentationID = 0
     var focusRequest = 0
@@ -108,8 +111,12 @@ struct CompactMenuView: View {
     private var resizeAnimation: Animation? {
         reduceMotion ? nil : .easeInOut(duration: Motion.collapseDuration)
     }
-    private var countdown: String {
+    /// Gate live countdown reads on panel visibility so a hidden retained
+    /// panel does not observe `manager.countdownText` at 1 Hz off-screen,
+    /// while a transient key-focus loss on the visible panel never blanks it.
+    var countdown: String {
         if model.isEnding { return MenuBarModel.endingText }
+        guard model.isVisible || model.isPresented else { return "" }
         return StatusRootView.countdownText(pending: menuBar.pendingCountdown, live: manager.countdownText, phase: menuBar.phase)
     }
     /// Recovery can fail after the submission finishes. Read its current
@@ -127,7 +134,7 @@ struct CompactMenuView: View {
                 } else {
                     HStack(spacing: DurationPillsView.spacing) {
                         SessionRunningControls(
-                            text: countdown, isStarting: isStarting,
+                            text: { countdown }, isStarting: isStarting,
                             showEnd: showsEnd,
                             reduceMotion: reduceMotion,
                             style: manager.config.countdownStyle,

@@ -295,12 +295,14 @@ final class PopoverStyleTests: XCTestCase {
             defer { window.orderOut(nil) }
             await rig.startSession()
             rig.controller.openPopover()
-            XCTAssertEqual(rig.controller.popover?.isShown, true)
+            let popover = rig.controller.popover
+            XCTAssertEqual(popover?.isShown, true)
             XCTAssertTrue(rig.controller.watchesForPopoverDismissal)
 
             rig.changeMode(next)
             XCTAssertFalse(rig.model.popoverShown, "\(next)")
-            XCTAssertEqual(rig.controller.popover?.isShown, false, "\(next)")
+            XCTAssertEqual(popover?.isShown, false, "\(next)")
+            XCTAssertNil(rig.controller.popover, "\(next)")
             XCTAssertFalse(rig.controller.watchesForPopoverDismissal, "\(next)")
             XCTAssertNil(rig.controller.nativeStatusItem.button?.action, "\(next)")
             rig.controller.openPopover()

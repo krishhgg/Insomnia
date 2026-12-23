@@ -136,12 +136,13 @@ final class PersistentStatusItemTests: XCTestCase {
 
         rig.changeMode(.minimal)
         XCTAssertFalse(dropdown.isShown)
+        XCTAssertNil(rig.controller.compactDropdown)
         XCTAssertFalse(rig.controller.compactModel.isPresented)
         XCTAssertEqual(rig.controller.compactModel.entry.input.hours, 2)
         rig.changeMode(.pills)
         rig.changeMode(.compact)
         rig.controller.iconTapped()
-        XCTAssertTrue(dropdown.isShown)
+        XCTAssertTrue(rig.controller.compactDropdown?.isShown == true)
         XCTAssertEqual(rig.controller.compactModel.entry.input.hours, 2)
     }
 
