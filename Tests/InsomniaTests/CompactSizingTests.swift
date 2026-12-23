@@ -18,6 +18,9 @@ final class CompactSizingTests: XCTestCase {
             harness = Harness()
             manager = harness.makeManager()
             manager.config.compactMode = true
+            // CompactMenuView gates live countdown reads on presentation so
+            // hidden retained panels do not redraw at 1 Hz off-screen.
+            compact.setPresented(true)
         }
 
         func measuredSize(file: StaticString = #filePath, line: UInt = #line) -> NSSize {

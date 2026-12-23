@@ -63,15 +63,15 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     var popoverAnchor: NSView?
     /// What closes the open popover besides the item: mouse-downs in other
     /// apps and in this app's other windows, the app going inactive, a
-    /// Space change. Installed on open, removed on close.
-    private var dismissMonitors: [Any] = []
-    private var dismissObservers: [(NotificationCenter, NSObjectProtocol)] = []
+    /// Space change. Installed on open, removed on close (and in `deinit`).
+    nonisolated(unsafe) private var dismissMonitors: [Any] = []
+    nonisolated(unsafe) private var dismissObservers: [(NotificationCenter, NSObjectProtocol)] = []
     /// Whether any of those is installed; tests check that none is left.
     var watchesForPopoverDismissal: Bool { !dismissMonitors.isEmpty || !dismissObservers.isEmpty }
     /// Windows taken off screen while the app activates for the popover,
     /// each with the window it goes back under (`activateLeavingWindowsInPlace`).
     private var parkedWindows: [(window: NSWindow, above: Int)] = []
-    private var parkObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var parkObserver: NSObjectProtocol?
     /// Counts opens, so a start that completes after the popover was closed
     /// and opened again does not close the new one, and a click outside an
     /// earlier one does not move focus away from it.
@@ -128,14 +128,14 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         }
     }
 
-    private var keyMonitor: Any?
-    private var localMouseMonitor: Any?
-    private var globalMouseMonitor: Any?
+    nonisolated(unsafe) private var keyMonitor: Any?
+    nonisolated(unsafe) private var localMouseMonitor: Any?
+    nonisolated(unsafe) private var globalMouseMonitor: Any?
     /// Holds keyboard focus while the pills are open; see `KeyCatcherPanel`.
-    private var keyCatcher: KeyCatcherPanel?
+    nonisolated(unsafe) private(set) var keyCatcher: KeyCatcherPanel?
     /// Waits out a press on the status item that took focus from the
     /// catcher; see `focusLost(_:)`.
-    private var refocusWatch: Timer?
+    nonisolated(unsafe) private(set) var refocusWatch: Timer?
     /// The pointer in screen coordinates, read when the catcher loses focus.
     /// Tests pin it, so the real pointer resting on the item does not change
     /// which branch they take.
@@ -146,13 +146,13 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     private var pendingTick: Timer?
     var pendingTickArmed: Bool { pendingTick != nil }
     /// Redraw of Minimal's arc between session changes. See `syncMinimalTick`.
-    private(set) var minimalTick: Timer?
+    nonisolated(unsafe) private(set) var minimalTick: Timer?
     /// While the popover is up, the watts and the battery's time left are
     /// read again this often. Both can change with no change in the
     /// percent or the charging state: IOKit's estimate goes from
     /// Calculating… to a time, and the draw moves.
     var popoverPowerInterval: TimeInterval = 10
-    private(set) var popoverPowerTick: Timer?
+    nonisolated(unsafe) private(set) var popoverPowerTick: Timer?
     /// The latest start, extend or end handed to the manager. The task
     /// finishes once its result is shown; tests wait for it.
     private(set) var sessionRequest: Task<Void, Never>?
@@ -216,11 +216,30 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     }
 
     /// Not `isolated deinit`, for the macOS 26.2 runtime abort described on
-    /// `DisplaySleepObserver`. A controller released while it waits for an
-    /// activation leaves no observer behind.
+    /// `DisplaySleepObserver`. Releases any observers, event monitors, or
+    /// timers left installed if the controller is deallocated while active.
     deinit {
         for (center, observer) in activationObservers {
             center.removeObserver(observer)
+        }
+        for (center, observer) in dismissObservers {
+            center.removeObserver(observer)
+        }
+        if let parkObserver {
+            NotificationCenter.default.removeObserver(parkObserver)
+        }
+        dismissMonitors.forEach(NSEvent.removeMonitor)
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        if let localMouseMonitor { NSEvent.removeMonitor(localMouseMonitor) }
+        if let globalMouseMonitor { NSEvent.removeMonitor(globalMouseMonitor) }
+        if Thread.isMainThread {
+            refocusWatch?.invalidate()
+            minimalTick?.invalidate()
+            popoverPowerTick?.invalidate()
+            MainActor.assumeIsolated { [keyCatcher] in
+                keyCatcher?.onFocusLost = nil
+                keyCatcher?.orderOut(nil)
+            }
         }
     }
 
@@ -254,6 +273,8 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         routeClicks(toButton: mode == .popover)
         if mode != .popover {
             closePopover()
+            popover?.delegate = nil
+            popover = nil
         }
         // A pending start or extension keeps its projection; its text takes
         // the new style's form (Popover's is to the minute).
@@ -275,6 +296,9 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             compactModel.entry.focused = model.focused
         }
         closeCompactDropdown()
+        if !compact {
+            compactDropdown = nil
+        }
         stageGeneration += 1
         removeMonitors()
         model.slotsPresent = false
@@ -304,6 +328,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             refresh: { [weak self] in self?.refreshMenuStatus() }
         )
         let dropdown = CompactDropdownController(content: AnyView(content.contextMenu { menu })) { [weak self] in
+            self?.compactModel.isVisible = false
             self?.compactModel.setPresented(false)
             self?.button?.highlight(false)
         }
@@ -313,6 +338,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
 
     func closeCompactDropdown(returnFocus: Bool = true) {
         compactDropdown?.close(returnFocus: returnFocus)
+        compactModel.isVisible = false
         compactModel.setPresented(false)
         button?.highlight(false)
     }
@@ -901,8 +927,13 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         let dropdown = makeCompactDropdown()
         guard !dropdown.isShown else { return }
         compactModel.focusDefaultFieldIfUntouched(manager.config.defaultFocusField)
+        compactModel.isVisible = true
         compactModel.setPresented(true)
         dropdown.show(relativeTo: button)
+        if !dropdown.isShown {
+            compactModel.isVisible = false
+            compactModel.setPresented(false)
+        }
         button.highlight(dropdown.isShown)
     }
 
@@ -2275,7 +2306,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     /// to another app while they show. Focus lost anywhere else (another app,
     /// Cmd-Tab) collapses at once.
     private func focusLost(_ panel: KeyCatcherPanel) {
-        guard Self.isClickOnItem(at: pointerLocation(), itemFrame: button?.window?.frame) else {
+        guard Self.isClickOnItem(at: pointerLocation(), itemFrame: (popoverAnchor ?? button)?.window?.frame) else {
             collapse(returnFocus: false)
             return
         }
@@ -2283,9 +2314,12 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         // replaces the first press's watch rather than racing it.
         stopRefocusWatch()
         var wait = RefocusWait()
-        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self, weak panel] _ in
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self, weak panel] timer in
+            guard let self else {
+                timer.invalidate()
+                return
+            }
             MainActor.assumeIsolated {
-                guard let self else { return }
                 guard let panel, self.keyCatcher === panel else {
                     self.stopRefocusWatch()
                     return
@@ -2380,8 +2414,8 @@ final class StatusHostingView: NSHostingView<StatusRootView> {
     /// How long after a press the keys held still count as its keys.
     /// A person rarely lets go of Option within 50 ms of the press.
     static let pressKeysWindow: TimeInterval = 0.05
-    private var pointerMonitor: Any?
-    private var releaseWatch: Timer?
+    nonisolated(unsafe) private var pointerMonitor: Any?
+    nonisolated(unsafe) private var releaseWatch: Timer?
     /// The drags and release a menu gesture still takes: those of the
     /// button of a right click's or a Control-click's press on this view,
     /// until that button's release or the next press. Empty with none
@@ -2630,9 +2664,16 @@ final class StatusHostingView: NSHostingView<StatusRootView> {
         stopWatchingRelease()
         var last = pointerInWindow(window)
         let template = EventBox(event)
-        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+            guard let self else {
+                timer.invalidate()
+                return
+            }
             MainActor.assumeIsolated {
-                guard let self, let window = self.window else { return }
+                guard let window = self.window else {
+                    self.stopWatchingRelease()
+                    return
+                }
                 let now = self.pointerInWindow(window)
                 if !self.buttonIsDown() {
                     self.stopWatchingRelease()
@@ -2650,6 +2691,13 @@ final class StatusHostingView: NSHostingView<StatusRootView> {
     private func stopWatchingRelease() {
         releaseWatch?.invalidate()
         releaseWatch = nil
+    }
+
+    /// Not `isolated deinit`, for the macOS 26.2 runtime abort described on
+    /// `DisplaySleepObserver`.
+    deinit {
+        if let pointerMonitor { NSEvent.removeMonitor(pointerMonitor) }
+        if Thread.isMainThread { releaseWatch?.invalidate() }
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {

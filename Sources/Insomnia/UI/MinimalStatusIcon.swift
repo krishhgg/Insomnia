@@ -43,10 +43,20 @@ struct MinimalStatusIcon: View {
         if isStarting { return MenuBarModel.startingText }
         if model.minimalBusy { return isRunning ? "Updating session" : "Ending session" }
         if isRunning {
+            let style = manager.config.countdownStyle
+            // Minute-level remaining text (or the static end time in end-time
+            // style) keeps tooltip and VoiceOver current without observing the
+            // 1 Hz countdown text and defeating `syncMinimalTick()`'s throttle.
             let countdown = StatusRootView.countdownText(
-                pending: model.pendingCountdown, live: manager.countdownText, phase: model.phase
+                pending: model.pendingCountdown,
+                live: StatusRootView.popoverLiveCountdown(
+                    style: style,
+                    remaining: manager.remainingText,
+                    endTime: manager.countdownText
+                ),
+                phase: model.phase
             )
-            return Self.runningStatus(countdown, style: manager.config.countdownStyle)
+            return Self.runningStatus(countdown, style: style)
         }
         return model.startError ?? "Inactive"
     }

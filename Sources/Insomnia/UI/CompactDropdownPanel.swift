@@ -21,6 +21,7 @@ final class CompactDropdownController: NSObject, NSWindowDelegate {
 
     let window: NSPanel
     private let hosting: NSHostingView<AnyView>
+    private let material: CompactDropdownMaterial
     private let focus: AppFocus
     private let onDismiss: () -> Void
     /// The app the user was in when the panel opened, to give focus back to
@@ -41,6 +42,7 @@ final class CompactDropdownController: NSObject, NSWindowDelegate {
         self.focus = focus
         self.onDismiss = onDismiss
         hosting = NSHostingView(rootView: content)
+        material = CompactDropdownMaterial(frame: NSRect(origin: .zero, size: CGSize(width: 208, height: 44)))
         window = CompactDropdownPanel(
             contentRect: NSRect(origin: .zero, size: CGSize(width: 208, height: 44)),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -61,7 +63,6 @@ final class CompactDropdownController: NSObject, NSWindowDelegate {
         window.hasShadow = true
         window.animationBehavior = .none
 
-        let material = CompactDropdownMaterial(frame: NSRect(origin: .zero, size: contentSize))
         hosting.frame = material.bounds
         hosting.autoresizingMask = [.width, .height]
         material.addSubview(hosting)
@@ -89,6 +90,7 @@ final class CompactDropdownController: NSObject, NSWindowDelegate {
         window.setFrame(target, display: false)
         guard !isShown else { return }
         isShown = true
+        material.state = .active
         anchorClickInProgress = false
         installEventMonitors()
         // Activate first, as `KeyCatcherPanel.takeFocus` does: a key panel
@@ -125,6 +127,7 @@ final class CompactDropdownController: NSObject, NSWindowDelegate {
         anchorClickInProgress = false
         removeEventMonitors()
         window.orderOut(nil)
+        material.state = .inactive
         onDismiss()
         if returnFocus { self.returnFocus() }
     }
@@ -281,7 +284,7 @@ private final class CompactDropdownMaterial: NSVisualEffectView {
         super.init(frame: frameRect)
         material = .popover
         blendingMode = .behindWindow
-        state = .active
+        state = .inactive
         wantsLayer = true
         layer?.cornerRadius = 14
         layer?.cornerCurve = .continuous

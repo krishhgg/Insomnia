@@ -70,17 +70,19 @@ struct StatusRootView: View {
         isRunning || phase == .starting
     }
 
-    private var countdownText: String {
+    var countdownText: String {
         Self.countdownText(pending: model.pendingCountdown, live: manager.countdownText, phase: model.phase)
     }
 
     /// What the countdown reads. A projection, when there is one, wins over
     /// the live text: an extension typed over a running session shows its
-    /// new end at Enter, not when the manager confirms it. Static so the
-    /// precedence can be pinned without a manager.
-    static func countdownText(pending: String?, live: String, phase: MenuBarModel.Phase) -> String {
+    /// new end at Enter, not when the manager confirms it. `live` is an
+    /// autoclosure so callers with a pending projection do not observe it.
+    /// Static so the precedence can be pinned without a manager.
+    static func countdownText(pending: String?, live: @autoclosure () -> String, phase: MenuBarModel.Phase) -> String {
         if let pending { return pending }
-        if !live.isEmpty { return live }
+        let current = live()
+        if !current.isEmpty { return current }
         // A start with no projection; should not happen but keeps the view total.
         return phase == .starting ? MenuBarModel.startingText : ""
     }
@@ -117,7 +119,7 @@ struct StatusRootView: View {
                 }
             } else if !compact && !minimal && showsCountdown {
                 SessionRunningControls(
-                    text: countdownText, isStarting: model.phase == .starting,
+                    text: { countdownText }, isStarting: model.phase == .starting,
                     showEnd: showsRunningControls, reduceMotion: reduceMotion,
                     style: manager.config.countdownStyle,
                     isPressed: buttonIsDown, pointer: pointerLocation,
@@ -272,18 +274,24 @@ struct StatusRootView: View {
 
     /// What VoiceOver reads on the eye when the bar shows no countdown.
     /// With the end time nothing ticks, so a time left would go stale; the
-    /// end time stays right without a redraw. Static so it can be pinned
-    /// without a view.
+    /// end time stays right without a redraw. Both strings are autoclosures
+    /// so modes without a live countdown do not observe the 1 Hz text.
+    /// Static so it can be pinned without a view.
     static func eyeAccessibilityValue(
         showsCountdown: Bool,
         running: Bool,
         style: CountdownStyle,
-        remaining: String,
-        endTime: String
+        remaining: @autoclosure () -> String,
+        endTime: @autoclosure () -> String
     ) -> String {
-        guard !showsCountdown, running, !remaining.isEmpty else { return "" }
-        if style == .endTime, !endTime.isEmpty { return "Ends at \(endTime)" }
-        return StatusMenu.remainingLine(remaining)
+        guard !showsCountdown, running else { return "" }
+        if style == .endTime {
+            let end = endTime()
+            if !end.isEmpty { return "Ends at \(end)" }
+        }
+        let left = remaining()
+        guard !left.isEmpty else { return "" }
+        return StatusMenu.remainingLine(left)
     }
 
     /// The manager refused the start: say so next to the pills the value is

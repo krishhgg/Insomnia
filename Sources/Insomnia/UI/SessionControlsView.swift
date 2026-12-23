@@ -68,7 +68,9 @@ struct DurationPillsView: View {
 /// The same countdown and hold-to-end control in both presentations.
 /// Direct children let the caller use the shared duration-row spacing.
 struct SessionRunningControls: View {
-    let text: String
+    /// Evaluated inside a leaf button view so 1 Hz countdown ticks do not
+    /// re-diff the surrounding status item, eye mark, or hold-to-end ring.
+    let text: () -> String
     let isStarting: Bool
     let showEnd: Bool
     let reduceMotion: Bool
@@ -96,24 +98,14 @@ struct SessionRunningControls: View {
     }
 
     var body: some View {
-        Button(action: onTapCountdown) {
-            Text(text)
-                .font(.system(size: 13, weight: .medium, design: .rounded))
-                .monospacedDigit()
-                // No content transition and no animation: a per-frame one is a
-                // per-frame status item re-render, about 23 ms each. See
-                // `Motion.countdownTick`.
-                .animation(Motion.countdownTick, value: text)
-                .padding(.trailing, 1)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(!isEnabled || isStarting)
+        CountdownButton(
+            text: text,
+            isStarting: isStarting,
+            isEnabled: isEnabled,
+            style: style,
+            onTapCountdown: onTapCountdown
+        )
         .transition(Motion.countdownTransition(reduceMotion: reduceMotion))
-        .help("Click to add time")
-        .accessibilityLabel(Self.countdownLabel(isStarting: isStarting, style: style))
-        .accessibilityValue(text)
-        .accessibilityHint("Activate to add time")
 
         if showEnd {
             HoldToEndButton(
@@ -125,5 +117,35 @@ struct SessionRunningControls: View {
             .disabled(!(endIsEnabled ?? (isEnabled && !isStarting)))
             .transition(Motion.ringTransition(reduceMotion: reduceMotion))
         }
+    }
+}
+
+/// Leaf view that isolates live 1 Hz countdown reads from sibling controls.
+private struct CountdownButton: View {
+    let text: () -> String
+    let isStarting: Bool
+    let isEnabled: Bool
+    let style: CountdownStyle
+    let onTapCountdown: () -> Void
+
+    var body: some View {
+        let current = text()
+        Button(action: onTapCountdown) {
+            Text(current)
+                .font(.system(size: 13, weight: .medium, design: .rounded))
+                .monospacedDigit()
+                // No content transition and no animation: a per-frame one is a
+                // per-frame status item re-render, about 23 ms each. See
+                // `Motion.countdownTick`.
+                .animation(Motion.countdownTick, value: current)
+                .padding(.trailing, 1)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled || isStarting)
+        .help("Click to add time")
+        .accessibilityLabel(SessionRunningControls.countdownLabel(isStarting: isStarting, style: style))
+        .accessibilityValue(current)
+        .accessibilityHint("Activate to add time")
     }
 }
