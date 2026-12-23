@@ -187,7 +187,7 @@ final class NetworkFailoverDriverTests: XCTestCase {
             config.tmuxTargets = ["agents:0.0"]
             config.tmuxNudgePressesEnter = pressEnter
             let clock = FakeClock(Date(timeIntervalSince1970: 1_800_000_000))
-            let n = NetworkFailover(paths: home.paths, keychain: FakeKeychainStore(), nudge: nudge, notifier: RecordingNotifier(), clock: { clock.now }) { config }
+            let n = NetworkFailover(paths: home.paths, keychain: FakeKeychainStore(), nudge: nudge, notifier: RecordingNotifier(), clock: { clock.now }) { [config] in config }
 
             await n.simulate(satisfied: false)
             clock.advance(130)
