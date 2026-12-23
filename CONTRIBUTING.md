@@ -1,17 +1,69 @@
 # Contributing
 
-Insomnia is a native Swift macOS app. Build and run the Swift test suite on
-macOS 26 with an Xcode toolchain that supports the package's Swift 6.2 tools
-version. Pull requests should include regression tests for changed behavior
-and pass the build, test, and shell-script checks.
+Build Insomnia on macOS 26 or later with Xcode and Swift 6.2 or later.
+Pull requests should include regression tests for changed behavior and pass
+the build, test, and shell-script checks.
 
-CI runs on every pull request and push to main. The macOS job parses
-`scripts/*.sh` with `/bin/bash -n` under the system bash 3.2 and greps them
-for bash 4 builtins and expansions (`mapfile`, `declare -A`, `${x,,}`),
-because the LaunchAgent, install.sh and uninstall.sh run under 3.2 and
-ShellCheck on Linux does not catch those. It then runs `swift test` and
-builds the release with `-Xswiftc -warnings-as-errors`, so a compiler
-warning fails the build. Two Linux jobs run ShellCheck over `scripts/` and
+## Test on your Mac
+
+From the repository root, run these tests without installing Insomnia.
+They check that app files stay in a temporary home and that session commands
+save a session, extend its deadline and clear the saved session when it ends.
+
+```sh
+swift test -j 2 --filter 'TestIsolationTests|SessionCommandTests/testCommandsRunLikeTheirMenuActions'
+```
+
+For a broader run on your Mac, skip these three suites. Leave them to
+hosted CI or an isolated macOS VM.
+
+```sh
+swift test -j 2 --skip 'UIStatusTests|UIStartupTests|KeychainStoreTests'
+```
+
+Read the XCTest results. For the quick check, look for `TestIsolationTests`
+and `testCommandsRunLikeTheirMenuActions` to pass. A filter can exit
+successfully with `No matching test cases were run`. If the count is zero
+or a case is missing, use `swift test list -j 2` to check its name.
+
+Check the skip count and reasons too. The suites excluded by `--skip` never
+start. Cases marked `skipped` don't count as passes. The tmux integration tests
+use private servers and skip unless tmux is at one of the
+[paths the app checks](Sources/Insomnia/System/TmuxNudge.swift). CI installs it.
+
+To focus on one suite, keep `--skip` and add a filter to the broader command.
+For example, `--filter '\.StoreTests/'` selects just `StoreTests`. A bare
+`StoreTests` pattern also matches `KeychainStoreTests`.
+
+| What changed | Local tests |
+|---|---|
+| Session commands or overlapping start and end requests | `SessionCommandTests`, `RecoverySafetyTests` |
+| Saved sessions, journal recovery or failed power restoration | `StoreTests`, `ReconcileTests`, `SleepGuardReadBackTests` |
+| Lid close and reopen, including which processes resume | `LidActionsTests`, `ReconcileLidGatingTests`, `FreezerTests` |
+| Recovery agent, installer or uninstaller | `LaunchdBackstopTests`, `RecoveryScriptTests` |
+| Hotspot failover | `NetworkFailoverDriverTests`, `NetworkFailoverCancellationTests` |
+| Sending keys to tmux panes | `TmuxLiveRunnerTests`, `TmuxTargetResolutionTests` |
+
+Tests with injected services and VM runs can't prove that a Mac sleeps or
+restores its settings after a lid close. Run the affected
+[hardware checks](docs/releasing.md#real-mac-checks-before-a-release) only
+under supervision with separate approval. See [Real-Mac evidence](#real-mac-evidence)
+for which changes need a report on the exact commit.
+
+## Continuous integration
+
+GitHub-hosted CI runs the full suite on macOS 26 and 27 for every pull request
+and push to main. If you open a pull request from a fork as an external
+contributor, the owner must approve the run first. Forks skip the optional
+[Mac mini VM job](docs/mac-mini-ci.md).
+
+Each hosted macOS job parses `scripts/*.sh` with `/bin/bash -n` under the
+system bash 3.2 and greps them for bash 4 builtins and expansions
+(`mapfile`, `declare -A`, `${x,,}`), because the LaunchAgent, install.sh and
+uninstall.sh run under 3.2 and ShellCheck on Linux does not catch those.
+Before `swift test`, each job builds the release with
+`-Xswiftc -warnings-as-errors`, so a compiler warning fails the build.
+Two Linux jobs run ShellCheck over `scripts/` and
 `.github/scripts/` and actionlint plus zizmor over `.github/workflows`. The
 Codex bot (the ChatGPT Codex connector) reviews a pull request when it opens
 or is marked ready for review. A push does not start a new review, so after
@@ -28,10 +80,7 @@ check also fails if a `# shellcheck` stands outside a comment, in a
 string, a here-document or backticks, since it could not then remove the
 directives without changing how the script parses.
 
-The tmux integration cases require tmux at one of the executable paths probed
-by the app. CI installs it explicitly; when checking a local run, inspect the
-skip count so missing tmux is not mistaken for integration coverage. Tests
-use private servers, not a contributor's existing panes.
+## Writing tests
 
 Use injected system dependencies and temporary journals for automated tests.
 The test bundle links the InsomniaTestHome target (Tests/InsomniaTestHome),
