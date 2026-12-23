@@ -92,15 +92,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
         }
         settingsWindow = settings
-        statusItem = StatusItemController(
+        let controller = StatusItemController(
             manager: manager,
             status: status,
             showSettings: { [weak settings] in settings?.show() },
             secrets: secrets,
             playSessionSound: { SessionSounds.shared.play($0) }
         )
+        statusItem = controller
         displaySleep = DisplaySleepObserver { [manager] asleep in manager.displaysAsleepChanged(asleep) }
-        timeChange = TimeChangeObserver { [manager] in manager.refreshCountdown() }
+        timeChange = TimeChangeObserver { [manager, weak controller] in
+            manager.refreshCountdown()
+            controller?.timeChanged()
+        }
         sessionCommands.onRequest = { [manager] request in
             Task { await manager.serve(request) }
         }

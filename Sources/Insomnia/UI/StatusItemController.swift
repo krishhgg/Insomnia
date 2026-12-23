@@ -140,11 +140,14 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     /// Tests pin it, so the real pointer resting on the item does not change
     /// which branch they take.
     var pointerLocation: () -> NSPoint = { NSEvent.mouseLocation }
-    /// 1 Hz redraw of the projected countdown while a start is pending, so
+    /// Adaptive redraw of the projected countdown while a start is pending, so
     /// it does not sit frozen for the seconds the recovery agent and pmset
     /// take and then jump on confirmation. The end time has nothing to tick.
     private var pendingTick: Timer?
     var pendingTickArmed: Bool { pendingTick != nil }
+    var pendingTickInterval: TimeInterval? { pendingTick?.timeInterval }
+    var pendingTickFireDate: Date? { pendingTick?.fireDate }
+    var pendingTickTolerance: TimeInterval? { pendingTick?.tolerance }
     /// Redraw of Minimal's arc between session changes. See `syncMinimalTick`.
     private(set) var minimalTick: Timer?
     /// While the popover is up, the watts and the battery's time left are
@@ -206,7 +209,11 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         statusItem.isVisible = true
         installHostingView()
         observeManager()
-        observeCountdownStyle()
+        manager.addCountdownStateListener { [weak self] in
+            guard let self else { return false }
+            self.syncPendingCountdownState()
+            return true
+        }
         observeDisplaySleep()
         observePresentation()
         observeMinimalProgress()
@@ -257,8 +264,9 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         }
         // A pending start or extension keeps its projection; its text takes
         // the new style's form (Popover's is to the minute).
+        let now = clock()
         if let projection = model.pendingProjection {
-            model.pendingCountdown = pendingText(projection, at: clock())
+            model.pendingCountdown = pendingText(projection, at: now)
         }
         // A presentation change must not leave a delayed Pills
         // reservation to land after Compact or Minimal takes over.
@@ -275,6 +283,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             compactModel.entry.focused = model.focused
         }
         closeCompactDropdown()
+        syncPendingTick(at: now)
         stageGeneration += 1
         removeMonitors()
         model.slotsPresent = false
@@ -304,16 +313,24 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             refresh: { [weak self] in self?.refreshMenuStatus() }
         )
         let dropdown = CompactDropdownController(content: AnyView(content.contextMenu { menu })) { [weak self] in
-            self?.compactModel.setPresented(false)
-            self?.button?.highlight(false)
+            guard let self else { return }
+            self.compactModel.setPresented(false)
+            self.manager.setCompactPanelOpen(false)
+            self.syncPendingTick()
+            self.button?.highlight(false)
         }
         compactDropdown = dropdown
         return dropdown
     }
 
     func closeCompactDropdown(returnFocus: Bool = true) {
+        let wasShown = compactDropdown?.isShown == true
         compactDropdown?.close(returnFocus: returnFocus)
         compactModel.setPresented(false)
+        if !wasShown, manager.compactPanelOpen {
+            manager.setCompactPanelOpen(false)
+            syncPendingTick()
+        }
         button?.highlight(false)
     }
 
@@ -694,22 +711,22 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         }
     }
 
-    /// Settings can change the countdown style while a start or an extension
-    /// is pending; the projected text and its tick follow it at once.
-    private func observeCountdownStyle() {
-        withObservationTracking {
-            _ = manager.config.countdownStyle
-        } onChange: { [weak self] in
-            Task { @MainActor in
-                guard let self else { return }
-                self.restylePendingCountdown()
-                self.observeCountdownStyle()
-            }
+    /// Synchronously update any pending projection and its timer when
+    /// countdown presentation (`menuBarMode`, `showMenuBarCountdown`,
+    /// `countdownStyle`) or `displaysAsleep` changes on the manager.
+    private func syncPendingCountdownState() {
+        let now = clock()
+        restylePendingCountdown(at: now)
+        if !manager.displaysAsleep, let projection = model.pendingProjection {
+            let text = pendingText(projection, at: now)
+            if model.pendingCountdown != text { model.pendingCountdown = text }
         }
+        syncPendingTick(at: now)
     }
 
-    /// The projected countdown stops redrawing while the displays sleep,
-    /// like the manager's, and catches up as soon as one wakes.
+    /// Minimal's arc stops redrawing while the displays sleep and catches up
+    /// as soon as one wakes. Pending countdown state is handled synchronously
+    /// via `SessionManager.addCountdownStateListener`.
     private func observeDisplaySleep() {
         withObservationTracking {
             _ = manager.displaysAsleep
@@ -717,23 +734,20 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             Task { @MainActor in
                 guard let self else { return }
                 if !self.manager.displaysAsleep {
-                    self.refreshPendingCountdown()
                     self.refreshMinimalProgress()
                 }
-                self.syncPendingTick()
                 self.syncMinimalTick()
                 self.observeDisplaySleep()
             }
         }
     }
 
-    private func restylePendingCountdown() {
+    private func restylePendingCountdown(at now: Date) {
         let style = manager.config.countdownStyle
         guard let projection = model.pendingProjection, projection.style != style else { return }
         let restyled = MenuBarModel.StartProjection(endsAt: projection.endsAt, shape: projection.shape, style: style)
         model.pendingProjection = restyled
-        model.pendingCountdown = pendingText(restyled, at: clock())
-        syncPendingTick()
+        model.pendingCountdown = pendingText(restyled, at: now)
     }
 
     private func managerChanged() {
@@ -902,8 +916,18 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         guard !dropdown.isShown else { return }
         compactModel.focusDefaultFieldIfUntouched(manager.config.defaultFocusField)
         compactModel.setPresented(true)
+        // Refresh synchronously before layout so the panel never flashes stale
+        // seconds, then align live and pending timers to panel visibility.
+        let now = clock()
+        manager.refreshCountdown()
+        if let projection = model.pendingProjection {
+            model.pendingCountdown = pendingText(projection, at: now)
+        }
         dropdown.show(relativeTo: button)
-        button.highlight(dropdown.isShown)
+        let shown = dropdown.isShown
+        manager.setCompactPanelOpen(shown)
+        syncPendingTick(at: now)
+        button.highlight(shown)
     }
 
     // MARK: Popover
@@ -964,6 +988,12 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         Task { await manager.checkSleepHeld() }
         // A journal entry the backstop cleared takes its line with it.
         manager.recheckUnclearedEntry()
+        manager.refreshCountdown()
+        if model.phase == .starting {
+            let now = clock()
+            refreshPendingCountdown(at: now)
+            syncPendingTick(at: now)
+        }
         recheckHotspotPassword()
         if model.startError == nil {
             model.clearFields()
@@ -1706,7 +1736,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         // leave in one relayout and the countdown scales in. Enter during
         // the open stagger folds whatever is up.
         model.phase = mode == .extend && manager.isActive ? .running : .starting
-        syncPendingTick()
+        syncPendingTick(at: now)
         withAnimation(Motion.base(reduceMotion: reduceMotion)) {
             model.focusVisible = false
         }
@@ -1829,21 +1859,67 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
 
     // MARK: Projected countdown
 
-    /// 1 Hz redraw of the projected countdown, aligned to whole wall-clock
-    /// seconds like the manager's live one. Runs only while the phase is
-    /// `.starting`, the countdown shows the time left and a display is
-    /// awake; stopped on confirmation, refusal or reopening. The timer runs
-    /// on the real run loop, so it is scheduled from `Date()`; the text it
-    /// draws reads `clock`.
-    private func armPendingTick() {
+    /// Desired cadence for the projected countdown while a start is pending.
+    var pendingCadence: CountdownCadence {
+        guard model.phase == .starting,
+              model.pendingProjection != nil,
+              !manager.displaysAsleep else { return .none }
+        return SessionMath.countdownCadence(
+            menuBarMode: manager.config.menuBarMode,
+            showMenuBarCountdown: manager.config.showMenuBarCountdown,
+            countdownStyle: manager.config.countdownStyle,
+            compactPanelOpen: manager.compactPanelOpen
+        )
+    }
+
+    /// Reformat a pending projection and realign its timer after a clock,
+    /// time zone, calendar day, or locale change (`TimeChangeObserver`).
+    func timeChanged() {
+        guard let projection = model.pendingProjection else { return }
+        let now = clock()
+        let text = pendingText(projection, at: now)
+        if model.pendingCountdown != text { model.pendingCountdown = text }
+        syncPendingTick(at: now)
+    }
+
+    /// Adaptive redraw of the projected countdown while a start is pending:
+    /// 1 Hz aligned to whole wall-clock seconds when seconds are visible
+    /// (Pills with countdown shown, or an open Compact panel), or one-shot
+    /// aligned to the next `formatRemaining` rollover otherwise. Stopped on
+    /// confirmation, refusal, display sleep, end-time style, or reopening.
+    /// The timer runs on the real run loop, so it is scheduled from `Date()`;
+    /// the text it draws reads `clock`. Both formatting and scheduling share
+    /// one `now` snapshot so a boundary crossing cannot skip a rollover.
+    private func armPendingTick(at now: Date) {
         stopPendingTick()
-        let first = SessionMath.nextSecondBoundary(after: Date())
-        let timer = Timer(fire: first, interval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refreshPendingCountdown() }
+        guard let projection = model.pendingProjection else { return }
+        switch pendingCadence {
+        case .none:
+            return
+        case .second:
+            let first = SessionMath.nextSecondBoundary(after: Date())
+            let timer = Timer(fire: first, interval: 1, repeats: true) { [weak self] timer in
+                guard let self else { timer.invalidate(); return }
+                MainActor.assumeIsolated { self.refreshPendingCountdown(at: self.clock()) }
+            }
+            timer.tolerance = 0.1
+            RunLoop.main.add(timer, forMode: .common)
+            pendingTick = timer
+        case .minute:
+            guard let nextFire = SessionMath.nextRemainingChange(endsAt: projection.endsAt, after: now) else { return }
+            let delay = max(nextFire.timeIntervalSince(now), 0.05)
+            let timer = Timer(fire: Date().addingTimeInterval(delay), interval: 0, repeats: false) { [weak self] timer in
+                guard let self else { timer.invalidate(); return }
+                MainActor.assumeIsolated {
+                    let now = self.clock()
+                    self.refreshPendingCountdown(at: now)
+                    self.syncPendingTick(at: now)
+                }
+            }
+            timer.tolerance = SessionMath.remainingChangeTolerance(for: delay)
+            RunLoop.main.add(timer, forMode: .common)
+            pendingTick = timer
         }
-        timer.tolerance = 0.1
-        RunLoop.main.add(timer, forMode: .common)
-        pendingTick = timer
     }
 
     private func stopPendingTick() {
@@ -1851,21 +1927,21 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         pendingTick = nil
     }
 
-    private func syncPendingTick() {
-        if model.phase == .starting, manager.config.countdownStyle == .remaining, !manager.displaysAsleep {
-            armPendingTick()
+    private func syncPendingTick(at now: Date? = nil) {
+        if pendingCadence != .none {
+            armPendingTick(at: now ?? clock())
         } else {
             stopPendingTick()
         }
     }
 
-    private func refreshPendingCountdown() {
+    private func refreshPendingCountdown(at now: Date) {
         guard model.phase == .starting, let projection = model.pendingProjection else {
             stopPendingTick()
             return
         }
         // Assigned only on a change: Popover's text changes once a minute.
-        let text = pendingText(projection, at: clock())
+        let text = pendingText(projection, at: now)
         if model.pendingCountdown != text { model.pendingCountdown = text }
     }
 
