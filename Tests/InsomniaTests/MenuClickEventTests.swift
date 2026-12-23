@@ -281,6 +281,60 @@ final class MenuClickEventTests: XCTestCase {
         return Rig(h: h, manager: manager, controller: controller, window: window, host: host, counts: counts)
     }
 
+    /// Exercise the controller's tap and hold actions against one temporary
+    /// store. The events go to the offscreen window with injected pointer
+    /// and button readings.
+    @MainActor
+    func testMinimalClicksStartAndExtendThenAHoldRestoresSleep() async throws {
+        let rig = await makeControllerRig(.minimal, osMajorVersion: 27)
+        defer {
+            rig.tearDown()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: rig.h.home.root.path))
+        }
+        rig.manager.config.defaultPreset = 60
+        rig.host.rootView.buttonIsDown = { [counts = rig.counts] in counts.leftDown }
+        rig.host.rootView.pointerLocation = { .zero }
+
+        await click(.leftMouseDown, .leftMouseUp, rig)
+        let started = await eventually { rig.manager.isActive }
+        XCTAssertTrue(started)
+        await rig.controller.sessionRequest?.value
+        let first = try XCTUnwrap(rig.h.store.loadSession())
+        let span = first.endsAt.timeIntervalSince(first.startedAt)
+        XCTAssertEqual(span, 60)
+        XCTAssertTrue(try XCTUnwrap(rig.h.store.loadState()).sleepDisabledByUs)
+        XCTAssertTrue(rig.h.guardFake.sleepDisabled)
+        print("Minimal click recorded \(span) seconds, fake sleep disabled = \(rig.h.guardFake.sleepDisabled)")
+
+        await click(.leftMouseDown, .leftMouseUp, rig)
+        let added = await eventually { rig.manager.session?.extensions == [60] }
+        XCTAssertTrue(added)
+        await rig.controller.sessionRequest?.value
+        let extended = try XCTUnwrap(rig.h.store.loadSession())
+        XCTAssertEqual(extended.startedAt, first.startedAt)
+        XCTAssertEqual(extended.endsAt, first.endsAt.addingTimeInterval(60))
+        XCTAssertEqual(extended.extensions, [60])
+        XCTAssertEqual(rig.manager.scheduledDeadline, extended.endsAt)
+        print("Minimal second click moved the deadline by \(extended.endsAt.timeIntervalSince(first.endsAt)) seconds")
+
+        // macOS 27 relays the release at once, even during a hold.
+        rig.window.mouseEvents.removeAll()
+        rig.counts.leftDown = true
+        await click(.leftMouseDown, .leftMouseUp, rig)
+        let ended = await eventually { !rig.manager.isActive && !rig.controller.model.minimalBusy }
+        XCTAssertTrue(ended)
+        rig.counts.leftDown = false
+        let released = await eventually { rig.window.mouseEvents == [.leftMouseDown, .leftMouseUp] }
+        XCTAssertTrue(released)
+        await rig.controller.sessionRequest?.value
+        XCTAssertEqual(rig.controller.model.phase, .idle)
+        XCTAssertNil(try rig.h.store.loadSession())
+        let state = try XCTUnwrap(rig.h.store.loadState())
+        XCTAssertFalse(state.isDirty)
+        XCTAssertFalse(rig.h.guardFake.sleepDisabled)
+        print("After Minimal hold and release, dirty journal = \(state.isDirty), fake sleep disabled = \(rig.h.guardFake.sleepDisabled)")
+    }
+
     /// The eye's tap comes on the release, and a person can let go of
     /// Option as they let go of the button. A macOS 26.6.2 VM run posted
     /// Option on both mouse events and released it 0.5 ms after the
