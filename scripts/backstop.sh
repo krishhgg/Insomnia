@@ -270,7 +270,7 @@ if (( force == 0 )) && [[ ! -e "$SESSION" && ! -L "$SESSION" && -f "$STATE" ]]; 
 fi
 
 # --- Lock --------------------------------------------------------------------
-"$MKDIR" -p "$APP_SUPPORT"
+[[ -d "$APP_SUPPORT" ]] || "$MKDIR" -p "$APP_SUPPORT"
 # An upgrade over an older build: tighten what it left loose (0644 files,
 # 0755 directories), since this run may write to them before the upgraded
 # app has opened them. umask only covers what this run creates. go-rwx
@@ -281,9 +281,39 @@ fi
 # through an allow entry, or a session a deny entry keeps unreadable, which
 # recovery treats as ended. A chmod that fails is logged as an error and
 # recovery goes on: a loose mode is no reason to leave the machine changed.
+# A batched stat pre-check skips chmod when group and other bits are already
+# clear, falling back to per-path chmod if stat fails or prints unexpected
+# output.
 tighten() { # path...
-  local p err
+  local p err stat_out m i ok=1
+  local -a targets modes
+  targets=()
   for p in "$@"; do
+    if [[ -e "$p" && ! -L "$p" ]]; then
+      targets+=("$p")
+    fi
+  done
+  (( ${#targets[@]} > 0 )) || return 0
+  modes=()
+  if stat_out="$("$STAT" -f '%Lp' -- "${targets[@]}" 2>/dev/null)"; then
+    while IFS= read -r m; do
+      if [[ "$m" =~ ^[0-7]{1,4}$ ]]; then
+        modes+=("$m")
+      else
+        ok=0
+        break
+      fi
+    done <<< "$stat_out"
+    (( ${#modes[@]} == ${#targets[@]} )) || ok=0
+  else
+    ok=0
+  fi
+  for (( i = 0; i < ${#targets[@]}; i++ )); do
+    if (( ok == 1 )); then
+      m="${modes[i]}"
+      (( (8#$m & 8#077) != 0 )) || continue
+    fi
+    p="${targets[i]}"
     if [[ -e "$p" && ! -L "$p" ]]; then
       if ! err="$("$CHMOD" go-rwx "$p" 2>&1)"; then
         log error "could not make $p owner-only: ${err:-chmod failed}" || true
@@ -292,11 +322,15 @@ tighten() { # path...
   done
 }
 tighten "$APP_SUPPORT" "$LOG_DIR" "$LOG" "$LOCK" "$STATE" "$SESSION"
-inode() { "$STAT" -f %i "$1" 2>/dev/null; }
+inode() { "$STAT" -f %i "$1" 2>/dev/null || true; }
 lock_shared=0
-if [[ -e /dev/fd/9 && -e "$LOCK" && -n "$(inode "$LOCK")" && "$(inode /dev/fd/9)" == "$(inode "$LOCK")" ]]; then
-  lock_shared=1 # fd 9 is the caller's handle on the lock file; share its lock.
-else
+if [[ -e /dev/fd/9 && -e "$LOCK" ]]; then
+  lock_ino="$(inode "$LOCK")"
+  if [[ -n "$lock_ino" && "$(inode /dev/fd/9)" == "$lock_ino" ]]; then
+    lock_shared=1 # fd 9 is the caller's handle on the lock file; share its lock.
+  fi
+fi
+if (( lock_shared == 0 )); then
   exec 9<>"$LOCK"
 fi
 lock_rc=0
@@ -339,9 +373,14 @@ is_positive_int() {
 # last poll still counts. A wall-clock change during the wait (the clock set
 # back or forward) lengthens or shortens it by that much.
 wait_for_status() { # file seconds
-  local deadline=$(( SECONDS + $2 ))
+  local deadline=$(( SECONDS + $2 )) delay=0.01
   while [[ ! -s "$1" ]] && (( SECONDS <= deadline )); do
-    sleep 0.1
+    sleep "$delay"
+    case "$delay" in
+      0.01) delay=0.02 ;;
+      0.02) delay=0.05 ;;
+      0.05) delay=0.1 ;;
+    esac
   done
   [[ -s "$1" ]]
 }
@@ -510,9 +549,14 @@ job_running() { # pid
 # wait_for_status (and within the same bounds), and checks once more after
 # the limit.
 wait_for_job() { # pid seconds
-  local deadline=$(( SECONDS + $2 ))
+  local deadline=$(( SECONDS + $2 )) delay=0.01
   while job_running "$1" && (( SECONDS <= deadline )); do
-    sleep 0.1
+    sleep "$delay"
+    case "$delay" in
+      0.01) delay=0.02 ;;
+      0.02) delay=0.05 ;;
+      0.05) delay=0.1 ;;
+    esac
   done
   ! job_running "$1"
 }
@@ -742,8 +786,8 @@ journal_shape_problems() { # file
       echo "frozenProcesses is a $t, not an array"
     else
       i=0
-      while [[ -n "$(type_of "$f" "frozenProcesses.$i")" ]]; do
-        if [[ "$(type_of "$f" "frozenProcesses.$i")" != dictionary ]]; then
+      while t="$(type_of "$f" "frozenProcesses.$i")"; [[ -n "$t" ]]; do
+        if [[ "$t" != dictionary ]]; then
           echo "frozenProcesses[$i] is not an object"
         else
           [[ "$(type_of "$f" "frozenProcesses.$i.pid")" == integer ]] || echo "frozenProcesses[$i].pid is not an integer"
@@ -764,8 +808,8 @@ journal_shape_problems() { # file
       echo "frozenPids is a $t, not an array"
     else
       i=0
-      while [[ -n "$(type_of "$f" "frozenPids.$i")" ]]; do
-        [[ "$(type_of "$f" "frozenPids.$i")" == integer ]] || echo "frozenPids[$i] is not an integer"
+      while t="$(type_of "$f" "frozenPids.$i")"; [[ -n "$t" ]]; do
+        [[ "$t" == integer ]] || echo "frozenPids[$i] is not an integer"
         i=$((i + 1))
       done
     fi
@@ -776,8 +820,8 @@ journal_shape_problems() { # file
       echo "savedAudioOutputs is a $t, not an array"
     else
       i=0
-      while [[ -n "$(type_of "$f" "savedAudioOutputs.$i")" ]]; do
-        if [[ "$(type_of "$f" "savedAudioOutputs.$i")" != dictionary ]]; then
+      while t="$(type_of "$f" "savedAudioOutputs.$i")"; [[ -n "$t" ]]; do
+        if [[ "$t" != dictionary ]]; then
           echo "savedAudioOutputs[$i] is not an object"
         else
           [[ "$(type_of "$f" "savedAudioOutputs.$i.deviceUID")" == string ]] || echo "savedAudioOutputs[$i].deviceUID is not a string"
@@ -801,8 +845,8 @@ journal_shape_problems() { # file
       echo "appNapOverrides is a $t, not an array"
     else
       i=0
-      while [[ -n "$(type_of "$f" "appNapOverrides.$i")" ]]; do
-        if [[ "$(type_of "$f" "appNapOverrides.$i")" != dictionary ]]; then
+      while t="$(type_of "$f" "appNapOverrides.$i")"; [[ -n "$t" ]]; do
+        if [[ "$t" != dictionary ]]; then
           echo "appNapOverrides[$i] is not an object"
         else
           [[ "$(type_of "$f" "appNapOverrides.$i.bundleId")" == string ]] || echo "appNapOverrides[$i].bundleId is not a string"
@@ -851,43 +895,91 @@ epoch_at() { # file keypath
   epoch_of "${v%$'\n'}"
 }
 
-# Prints one line per way session.json does not have the shape the app's
-# Session decoder needs (Session.swift): a JSON object whose startedAt and
-# endsAt are dates as Store.swift writes them and whose extensions is an
-# array of numbers. All three are required; extra keys are ignored, as in
-# Swift. The app refuses a file with any of these problems, so the shell
-# does not act on its endsAt either.
+# Checks whether session.json has the shape the app's Session decoder needs
+# (Session.swift): a JSON object whose startedAt and endsAt are dates as
+# Store.swift writes them and whose extensions is an array of numbers. All
+# three are required; extra keys are ignored, as in Swift. The app refuses a
+# file with any of these problems, so the shell does not act on its endsAt
+# either. Sets session_problems (newline-separated, empty when valid),
+# ends_at, and ends_epoch directly so the caller does not re-read endsAt.
 session_shape_problems() { # file
-  local f="$1" key t i
+  local f="$1" key t i v ep first_ch="" line json_out ext_json
+  local nl=$'\n' ws=$' \t\r'
+  local ext_re='^\[-?(0|[1-9][0-9]*)(,-?(0|[1-9][0-9]*))*\]$'
+  session_problems=""
+  ends_at=""
+  ends_epoch=""
   # plutil also reads XML and binary property lists, which the app's
   # JSONDecoder refuses, so the file itself must start with "{" too.
-  if [[ "$(LC_ALL=C tr -d ' \t\r\n' < "$f" 2>/dev/null | head -c 1)" != "{" ]] \
-     || [[ "$("$PLUTIL" -convert json -o - "$f" 2>/dev/null | head -c 1)" != "{" ]]; then
-    echo "session.json is not a JSON object"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line#"${line%%[!"$ws"]*}"}"
+    if [[ -n "$line" ]]; then
+      first_ch="${line:0:1}"
+      break
+    fi
+  done < "$f"
+  if [[ "$first_ch" != "{" ]]; then
+    session_problems="session.json is not a JSON object"
+    return 0
+  fi
+  json_out="$("$PLUTIL" -convert json -o - "$f" 2>/dev/null || true)"
+  if [[ "${json_out:0:1}" != "{" ]]; then
+    session_problems="session.json is not a JSON object"
     return 0
   fi
   for key in startedAt endsAt; do
-    t="$(type_of "$f" "$key")"
-    if [[ -z "$t" ]]; then
-      echo "$key is missing"
-    elif [[ "$t" != string ]]; then
-      echo "$key is a JSON $t, not a date string"
-    elif [[ -z "$(epoch_at "$f" "$key")" ]]; then
-      echo "$key is not a date in the form 2027-01-15T08:00:00Z or 2027-01-15T10:00:00+02:00"
+    if [[ "$key" == endsAt ]]; then
+      v="$(extract "$f" "$key" || true; echo .)"
+      v="${v%.}"
+      v="${v%$'\n'}"
+      ep="$(epoch_of "$v")"
+    else
+      ep="$(epoch_at "$f" "$key" || true)"
+    fi
+    if [[ -n "$ep" ]]; then
+      if [[ "$key" == endsAt ]]; then
+        ends_at="$v"
+        ends_epoch="$ep"
+      fi
+    else
+      t="$(type_of "$f" "$key")"
+      if [[ -z "$t" ]]; then
+        session_problems+="${session_problems:+$nl}$key is missing"
+      elif [[ "$t" != string ]]; then
+        session_problems+="${session_problems:+$nl}$key is a JSON $t, not a date string"
+      else
+        session_problems+="${session_problems:+$nl}$key is not a date in the form 2027-01-15T08:00:00Z or 2027-01-15T10:00:00+02:00"
+      fi
     fi
   done
   t="$(type_of "$f" extensions)"
   if [[ -z "$t" ]]; then
-    echo "extensions is missing"
+    session_problems+="${session_problems:+$nl}extensions is missing"
   elif [[ "$t" != array ]]; then
-    echo "extensions is a JSON $t, not an array"
+    session_problems+="${session_problems:+$nl}extensions is a JSON $t, not an array"
   else
-    i=0
-    while [[ -n "$(type_of "$f" "extensions.$i")" ]]; do
-      t="$(type_of "$f" "extensions.$i")"
-      [[ "$t" == integer || "$t" == float ]] || echo "extensions[$i] is a JSON $t, not a number"
-      i=$((i + 1))
-    done
+    # Single-probe fast path when empty; when populated, bulk-extract once
+    # and accept plain integer arrays in pure bash (plutil prints whole-number
+    # floats like 3600.0 and 1e3 as integers too), falling back to the
+    # per-entry plutil check for floats or invalid elements so exact types and
+    # messages stay identical.
+    t="$(type_of "$f" "extensions.0")"
+    if [[ -n "$t" ]]; then
+      ext_json=""
+      if [[ "$t" == integer || "$t" == float ]]; then
+        ext_json="$(extract_json "$f" extensions || true)"
+      fi
+      if [[ -z "$ext_json" ]] || ! [[ "$ext_json" =~ $ext_re ]]; then
+        i=0
+        while [[ -n "$t" ]]; do
+          if [[ "$t" != integer && "$t" != float ]]; then
+            session_problems+="${session_problems:+$nl}extensions[$i] is a JSON $t, not a number"
+          fi
+          i=$((i + 1))
+          t="$(type_of "$f" "extensions.$i")"
+        done
+      fi
+    fi
   fi
 }
 
@@ -895,6 +987,7 @@ session_shape_problems() { # file
 # session_state: none | valid | expired | malformed | unreadable
 session_state=none
 ends_at=""
+ends_epoch=""
 unreadable_why=""
 session_problems=""
 if [[ -e "$SESSION" ]]; then
@@ -907,16 +1000,13 @@ if [[ -e "$SESSION" ]]; then
     session_state=unreadable
     unreadable_why="permissions or I/O"
   else
-    session_problems="$(session_shape_problems "$SESSION")"
+    session_shape_problems "$SESSION"
     if [[ -n "$session_problems" ]]; then
       session_state=malformed
+    elif (( ends_epoch > $("$DATE" -u +%s) )); then
+      session_state=valid
     else
-      ends_at="$(extract "$SESSION" endsAt || true)"
-      if (( $(epoch_at "$SESSION" endsAt) > $("$DATE" -u +%s) )); then
-        session_state=valid
-      else
-        session_state=expired
-      fi
+      session_state=expired
     fi
   fi
 fi
