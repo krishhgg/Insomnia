@@ -4176,15 +4176,17 @@ final class RecoveryScriptTests: XCTestCase {
         XCTAssertTrue(waitUntil(15) { self.fx.calls().filter { $0 == "sudo SIGTERM" }.count == 2 },
                       "one SIGTERM from the group, one from the supervisor at the limit: \(fx.calls())")
         XCTAssertTrue(waitUntil(10) { self.statusLines() == ["alive"] }, "the supervisor reached the end of the grace: \(self.statusLines())")
-        XCTAssertEqual(fx.calls().filter { $0 == "sudo SIGTERM" }.count, 2, "\(fx.calls())")
-        XCTAssertEqual(fx.calls().filter { $0 == "sudo SIGHUP" }.count, 1, "\(fx.calls())")
-        XCTAssertEqual(fx.calls().filter { !$0.hasPrefix("sudo SIG") }, ["sudo -n \(fx.fakePmset) -a disablesleep 0"],
+        let calls = fx.calls()
+        XCTAssertEqual(calls.filter { $0 == "sudo SIGTERM" }.count, 2, "\(calls)")
+        XCTAssertEqual(calls.filter { $0 == "sudo SIGHUP" }.count, 1, "\(calls)")
+        XCTAssertEqual(calls.filter { !$0.hasPrefix("sudo SIG") }, ["sudo -n \(fx.fakePmset) -a disablesleep 0"],
                        "the command had closed fd 9, and nothing else ran")
         XCTAssertNil(fx.commandEnded(), "never SIGKILLed")
         XCTAssertFalse(try fx.lockIsFree(), "the supervisor still holds the lock for its live command")
 
         fx.releaseCommand()
         try assertLockHeldUntilGone(command, within: 10)
+        XCTAssertEqual(fx.calls(), calls, "no more signals or commands before reaping")
         XCTAssertEqual(fx.commandEnded(), "released")
         XCTAssertTrue(fx.log().contains("left running after SIGTERM, has exited"), fx.log())
         let s = try fx.stateJSON()
@@ -7077,7 +7079,7 @@ private final class ScriptFixture {
                 # "drops-fd9-logs-signals": like "logs-term", after closing
                 # its fd 9 the way sudo does, and every SIGHUP it gets is
                 # logged as "sudo SIGHUP".
-                drops-fd9-logs-signals) exec 9<&-; trap 'echo "sudo SIGHUP" >> "\(calls)"' HUP; hang_on_term ignore ;;
+                drops-fd9-logs-signals) exec 9<&-; hang_on_term group ;;
                 # "signals-self": for SIGTERM and then SIGHUP, a shell that
                 # inherits this command's signal actions sends itself the
                 # signal and, if it is still there afterwards, logs "sudo
@@ -7673,21 +7675,40 @@ private final class ScriptFixture {
     /// wait for it. `hang_on_term stop` logs "sudo SIGTERM" and exits on
     /// SIGTERM, the way sudo ends a policy check. `hang_on_term ignore` logs
     /// it and keeps running until the test calls releaseCommand (or the
-    /// fixture goes, or a 60 s watchdog), then writes command.ended. Both
-    /// note an inherited fd 9 and record the pid in `sudo.hung.pid`, once
-    /// the SIGTERM trap and the watchdog's deadline are in place. The
-    /// watchdog runs on bash's SECONDS, so the fake forks nothing but
-    /// /bin/sleep while it waits. A test may signal the fake's process
-    /// group as soon as the pid appears, and a signal that killed a `date`
-    /// setting the deadline would leave it at 60, ending the fake at once.
-    /// A command substitution would also log one signal twice. Bash 3.2
-    /// starts it with the shell's pending traps and trap commands, so a
-    /// SIGTERM that lands just before the fork runs the trap in both.
+    /// fixture goes, or a 60 s watchdog), then writes command.ended. Use
+    /// SECONDS here since a command substitution can inherit pending traps.
+    ///
+    /// In group mode, SIGHUP can arrive while bash 3.2 is still running
+    /// the SIGTERM trap and run that same trap again. Exec keeps the pid
+    /// and group. Count signals with kqueue, including multiple arrivals
+    /// in one event, and publish the pid only once both filters are ready.
     func sudoHangHere() -> String {
         """
         hang_on_term() {
           calls_log="\(callsLog.path)"
           if { : >&9; } 2>/dev/null; then echo 'sudo FD9-OPEN' >> "$calls_log"; fi
+          if [[ "$1" == group ]]; then
+            exec /usr/bin/python3 -IS - "\(root.path)" >> "$calls_log" <<'PY'
+        import os, select, signal, sys, time
+        from pathlib import Path
+
+        root = Path(sys.argv[1])
+        queue = select.kqueue()
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
+            queue.control([select.kevent(sig, filter=select.KQ_FILTER_SIGNAL, flags=select.KQ_EV_ADD)], 0)
+        deadline = time.monotonic() + 60
+        (root / "sudo.hung.pid").write_text(str(os.getpid()))
+        while root.is_dir():
+            released = (root / "release").exists()
+            done = released or time.monotonic() >= deadline
+            for event in queue.control(None, 2, 0 if done else 0.1):
+                print(f"sudo {signal.Signals(event.ident).name}\\n" * event.data, end="", flush=True)
+            if done:
+                (root / "command.ended").write_text("released" if released else "watchdog")
+                break
+        PY
+          fi
           if [[ "$1" == stop ]]; then
             trap 'echo "sudo SIGTERM" >> "$calls_log"; exit 143' TERM
           else
