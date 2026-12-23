@@ -346,6 +346,22 @@ jobs:
         # that posts the merge-gate statuses runs on this runner's bash.
         run: bash .github/scripts/merge-gate-test.sh
 
+  sleep-recovery:
+    name: Check sleep recovery model
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the crash and retry model with TLC
+        run: |
+          export PATH="$JAVA_HOME_21_X64/bin:$PATH"
+          java -version
+          .github/scripts/check-sleep-recovery.sh
+
   lint-workflows:
     name: Lint workflows
     # actionlint checks workflow syntax, expressions and runner labels and
