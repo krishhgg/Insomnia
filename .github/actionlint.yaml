@@ -1,9 +1,6 @@
-# xcode-27 is a GitHub-hosted image (macOS 27, public preview since July
-# 2026), not a self-hosted runner. actionlint 1.7.12, the version CI pins,
-# predates it and rejects unknown labels, so it is listed here. Remove the
-# entry once a pinned actionlint knows the label.
-#
-# insomnia-mini is the owner's Mac mini (.github/workflows/mac-mini.yml).
+# CI and Release use GitHub's hosted macOS 27 image. actionlint 1.7.12
+# needs the label here until we pin a version that recognizes it.
+# Only the manual Mac mini workflow uses a self-hosted runner.
 self-hosted-runner:
   labels:
     - xcode-27

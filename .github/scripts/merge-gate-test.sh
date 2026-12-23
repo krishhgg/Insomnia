@@ -21,7 +21,7 @@ BOT='github-actions[bot]'
 HEAD_SHA=1111111111111111111111111111111111111111
 MAIN_SHA=2222222222222222222222222222222222222222
 OLD_SHA=3333333333333333333333333333333333333333
-CI_CHECKS='["Swift test and release build (macOS 26)", "Swift test and release build (macOS 27)",
+CI_CHECKS='["Swift test and release build (macOS 27)",
   "ShellCheck scripts", "Lint workflows"]'
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/merge-gate-test.XXXXXX")
@@ -209,16 +209,16 @@ head_tree() {
   jq -n --argjson t "$1" --argjson cut "${2:-false}" '{truncated: $cut, tree: $t}' | json "git_trees_$HEAD_SHA"
 }
 
-# ci_runs <main sha>: the four CI jobs, ids 11 to 14, passed on the head,
+# ci_runs <main sha>: the CI jobs passed on the head,
 # each with a Tested merge note naming that main.
 ci_runs() {
   local id
   jq -n --argjson names "$CI_CHECKS" '{check_runs: [$names | to_entries[]
     | {id: (.key + 11), name: .value, status: "completed", conclusion: "success", app: {id: 15368}}]}' |
     json "commits_${HEAD_SHA}_check-runs"
-  for id in 11 12 13 14; do
+  while read -r id; do
     note "$id" "main $1, pull request head $HEAD_SHA"
-  done
+  done < <(jq -r '.check_runs[].id' "$dir/commits_${HEAD_SHA}_check-runs.json")
 }
 
 # note <check run id> [message]...: the run's annotations: a warning, then
@@ -258,7 +258,7 @@ threads() {
 }
 
 # Pull request #5 from "someone" changes a doc. The owner added the
-# accepted label, the Codex bot found nothing in the head, the four CI jobs passed on
+# accepted label, the Codex bot found nothing in the head, the CI jobs passed on
 # the current main, and a ruleset nobody can bypass requires everything.
 baseline() {
   echo '[]' | json "commits_${HEAD_SHA}_statuses"
@@ -752,37 +752,51 @@ test_check_refuses_ci_on_an_older_main() {
   run 1 check 5
   says "success on main 3333333, but main is now 2222222; run:"
   says "rerun 5"
-  says "NOT READY: #5 at 1111111, 4 failing"
+  says "NOT READY: #5 at 1111111, 3 failing"
 }
 
 test_check_refuses_a_newer_run_still_going() {
   all_gates_pass
   mv "$dir/commits_${HEAD_SHA}_check-runs.json" "$dir/commits_${HEAD_SHA}_check-runs.1.json"
-  echo '{"check_runs": [{"id": 21, "name": "Swift test and release build (macOS 26)", "status": "in_progress",
+  echo '{"check_runs": [{"id": 21, "name": "Swift test and release build (macOS 27)", "status": "in_progress",
     "conclusion": null, "app": {"id": 15368}}]}' | json "commits_${HEAD_SHA}_check-runs.2"
   run 1 check 5
+  says "FAIL  Swift test and release build (macOS 27)"
   says "in_progress, none"
   says "1 failing"
 }
 
+test_check_needs_a_passing_macos_run() {
+  all_gates_pass
+  change "commits_${HEAD_SHA}_check-runs" '(.check_runs[] | select(.name == "Swift test and release build (macOS 27)")).conclusion = "failure"'
+  run 1 check 5
+  says "FAIL  Swift test and release build (macOS 27)"
+  says "completed, failure"
+  change "commits_${HEAD_SHA}_check-runs" 'del(.check_runs[] | select(.name == "Swift test and release build (macOS 27)"))'
+  run 1 check 5
+  says "FAIL  Swift test and release build (macOS 27)"
+  says "no run on 1111111"
+}
+
 test_check_needs_exactly_one_tested_merge_note() {
   all_gates_pass
-  note 12 "main $MAIN_SHA, pull request head $HEAD_SHA" "main $MAIN_SHA, pull request head $HEAD_SHA"
+  note 11 "main $MAIN_SHA, pull request head $HEAD_SHA" "main $MAIN_SHA, pull request head $HEAD_SHA"
   run 1 check 5
   says "2 Tested merge notes, not 1"
-  note 12
+  note 11
   run 1 check 5
   says "0 Tested merge notes, not 1"
-  note 12 "main $MAIN_SHA, pull request head $OLD_SHA"
+  note 11 "main $MAIN_SHA, pull request head $OLD_SHA"
   run 1 check 5
   says "its note names head 3333333"
 }
 
 test_check_ignores_runs_from_other_apps() {
   all_gates_pass
-  change "commits_${HEAD_SHA}_check-runs" '(.check_runs[] | select(.id == 13)).conclusion = "failure"
+  change "commits_${HEAD_SHA}_check-runs" '(.check_runs[] | select(.name == "ShellCheck scripts")).conclusion = "failure"
     | .check_runs += [{id: 30, name: "ShellCheck scripts", status: "completed", conclusion: "success", app: {id: 999}}]'
   run 1 check 5
+  says "FAIL  ShellCheck scripts"
   says "completed, failure"
 }
 
@@ -814,13 +828,13 @@ test_check_needs_rules_nobody_can_bypass() {
   all_gates_pass
   rules 2
   run 1 check 5
-  says "not required by a ruleset you cannot bypass: Swift test and release build (macOS 26),"
+  says "not required by a ruleset you cannot bypass: Swift test and release build (macOS 27),"
   rules 1 merge-gate/codex
   run 1 check 5
   says "cannot bypass: merge-gate/codex;"
   rules 1 '' -
   run 1 check 5
-  says "not pinned to GitHub Actions: Swift test and release build (macOS 26),"
+  says "not pinned to GitHub Actions: Swift test and release build (macOS 27),"
   rules
   change rules_branches_main '(.[] | select(.type == "pull_request")).parameters.required_review_thread_resolution = false'
   run 1 check 5

@@ -3,7 +3,7 @@
 #
 # The main ruleset refuses a merge until every required check passes at the
 # pull request's head commit, the newest commit on its branch. Besides the
-# four CI jobs it requires five commit statuses, which this script posts and
+# three CI jobs it requires five commit statuses, which this script posts and
 # reads:
 #
 #   merge-gate/codex-bot The Codex bot (the ChatGPT Codex connector app)
@@ -86,7 +86,6 @@ BASE=main
 # GitHub Actions, the app every CI check run must come from.
 ACTIONS_APP_ID=15368
 CI_CHECKS=(
-  "Swift test and release build (macOS 26)"
   "Swift test and release build (macOS 27)"
   "ShellCheck scripts"
   "Lint workflows"

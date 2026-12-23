@@ -5,33 +5,21 @@ name: Mac mini
 # suite, the UI and Keychain tests included, which nobody runs on their own
 # Mac. docs/mac-mini-ci.md has the setup and what a job in the VM can reach.
 #
-# Not a required check. A job waits in the queue while the mini is off,
-# and GitHub cancels it after 24 hours.
-#
-# A pull request from a fork skips the job, so fork code reaches the mini
-# only through a branch in this repository, which the owner makes after
-# reading it. That alone is no fence: a fork's pull request can edit this
-# file. The fence is GitHub's approval of fork runs; see the doc.
+# Dispatch manually only when the runner is available. This job is optional.
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    # As in ci.yml: `merge-gate.sh rerun` toggles draft to test again.
-    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: mini-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: mini-${{ github.sha }}
+  cancel-in-progress: false
 
 jobs:
   swift:
     name: Swift test (Mac mini, macOS 27 VM)
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, insomnia-mini]
     timeout-minutes: 60
     steps:
@@ -48,20 +36,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Note which main this run tests
-        # The same note as ci.yml's. merge-gate.sh check needs one in each
-        # required check, so this job can become one without a change here.
-        if: github.event_name == 'pull_request'
-        run: |
-          parents=$(git cat-file -p HEAD | sed -n 's/^parent //p')
-          base=$(printf '%s\n' "$parents" | sed -n 1p)
-          head=$(printf '%s\n' "$parents" | sed -n 2p)
-          if [ -z "$head" ]; then
-            echo "::warning::HEAD is not a merge commit, so this run names no main"
-          else
-            echo "::notice title=Tested merge::main $base, pull request head $head"
-          fi
 
       - name: Print macOS and toolchain versions
         run: |
