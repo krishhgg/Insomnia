@@ -304,7 +304,7 @@ final class SettingsPerformanceTests: XCTestCase {
         XCTAssertEqual(diskWrites, 0)
         XCTAssertEqual(recheckCalls, 0)
 
-        try await Task.sleep(for: .milliseconds(160))
+        await draft.waitForPendingCommit()
 
         XCTAssertFalse(draft.hasPendingCommit)
         XCTAssertEqual(manager.config.hotspotSSID, target)
@@ -422,7 +422,7 @@ final class SettingsPerformanceTests: XCTestCase {
                 draft.runRecheck { try? await Task.sleep(for: .seconds(10)) }
             }
         )
-        try await Task.sleep(for: .milliseconds(100))
+        await draft.waitForPendingCommit()
         XCTAssertEqual(recheckSSIDs, ["Other"])
         XCTAssertTrue(draft.hasActiveRecheck)
 
@@ -433,7 +433,7 @@ final class SettingsPerformanceTests: XCTestCase {
             recheck: { recheckSSIDs.append(committed) }
         )
         XCTAssertFalse(draft.hasActiveRecheck)
-        try await Task.sleep(for: .milliseconds(100))
+        await draft.waitForPendingCommit()
         XCTAssertEqual(committed, "Phone")
         XCTAssertEqual(recheckSSIDs, ["Other", "Phone"])
     }
@@ -464,7 +464,7 @@ final class SettingsPerformanceTests: XCTestCase {
         let secrets = KeychainHotspotSecretStore(keychain: keychain, queue: KeychainQueue()) {
             manager.config.hotspotSSID
         }
-        let draft = HotspotSSIDDraft(initial: manager.config.hotspotSSID, debounceDelay: .milliseconds(120))
+        let draft = HotspotSSIDDraft(initial: manager.config.hotspotSSID, debounceDelay: .milliseconds(400))
         var field = HotspotPasswordField()
         var rechecks = 0
 
@@ -484,15 +484,16 @@ final class SettingsPerformanceTests: XCTestCase {
             }
         )
 
-        // Save fails before the 120ms debounce fires.
+        // Save fails before the debounce fires.
         keychain.release()
         let outcome = await saving.value
+        XCTAssertTrue(draft.hasPendingCommit)
         draft.completeSave(outcome, hotspot: &field, services: nil) { _ in rechecks += 1 }
         let expectedNotice = outcome.notice
         XCTAssertNotNil(expectedNotice)
 
-        // Wait past the debounce delay: SSID persists, error stays, no recheck runs.
-        try await Task.sleep(for: .milliseconds(220))
+        // Wait for the debounce commit: SSID persists, error stays, no recheck runs.
+        await draft.waitForPendingCommit()
         XCTAssertEqual(manager.config.hotspotSSID, "Other Phone")
         XCTAssertEqual(rechecks, 0, "pending edit from during a failed save must not erase the error")
         XCTAssertEqual(field.notice, expectedNotice)
@@ -503,7 +504,7 @@ final class SettingsPerformanceTests: XCTestCase {
             commit: { value in manager.updateConfig { $0.hotspotSSID = value } },
             recheck: { rechecks += 1 }
         )
-        try await Task.sleep(for: .milliseconds(220))
+        await draft.waitForPendingCommit()
         XCTAssertEqual(manager.config.hotspotSSID, "Third Phone")
         XCTAssertEqual(rechecks, 1)
     }
@@ -536,7 +537,7 @@ final class SettingsPerformanceTests: XCTestCase {
             commit: { committed = $0 },
             recheck: { startRecheck() }
         )
-        try await Task.sleep(for: .milliseconds(120))
+        await draft.waitForPendingCommit()
         XCTAssertEqual(committed, "Other")
         XCTAssertEqual(rechecksStarted, 1)
         XCTAssertTrue(draft.hasActiveRecheck)
@@ -552,7 +553,7 @@ final class SettingsPerformanceTests: XCTestCase {
             commit: { committed = $0 },
             recheck: { startRecheck() }
         )
-        try await Task.sleep(for: .milliseconds(120))
+        await draft.waitForPendingCommit()
         XCTAssertEqual(committed, "Other ")
         XCTAssertEqual(rechecksStarted, 1, "trailing space after failed save must not start a new recheck")
         XCTAssertEqual(field.notice, "Save refused")
@@ -565,6 +566,7 @@ final class SettingsPerformanceTests: XCTestCase {
     func testLoadFinishingMidEditDefersRetryUntilCommitAndPreservesUnreadableNotice() async throws {
         final class UnreadableOtherKeychain: KeychainStoring, @unchecked Sendable {
             let loadEntered = XCTestExpectation(description: "initial load entered keychain")
+            let loadReturning = XCTestExpectation(description: "initial load returning from keychain")
             private let releaseLoad = DispatchSemaphore(value: 0)
             private let lock = NSLock()
             private var _reads: [String] = []
@@ -579,6 +581,7 @@ final class SettingsPerformanceTests: XCTestCase {
                 if firstRead {
                     loadEntered.fulfill()
                     releaseLoad.wait()
+                    loadReturning.fulfill()
                     return "oldpw"
                 }
                 if account == "Other Phone" {
@@ -599,7 +602,7 @@ final class SettingsPerformanceTests: XCTestCase {
         let secrets = KeychainHotspotSecretStore(keychain: keychain, queue: KeychainQueue()) {
             manager.config.hotspotSSID
         }
-        let draft = HotspotSSIDDraft(initial: manager.config.hotspotSSID, debounceDelay: .milliseconds(100))
+        let draft = HotspotSSIDDraft(initial: manager.config.hotspotSSID, debounceDelay: .milliseconds(400))
         var field = HotspotPasswordField()
         var committedHistory: [String] = []
         let recheckDone = expectation(description: "committed SSID recheck finished")
@@ -674,9 +677,12 @@ final class SettingsPerformanceTests: XCTestCase {
             recheck: { startRecheck(fulfillOnFinish: true) }
         )
         keychain.releaseInitialLoad()
-        try await Task.sleep(for: .milliseconds(30))
+        await fulfillment(of: [keychain.loadReturning], timeout: 5)
+        await Task.yield()
+        await Task.yield()
 
         // Partial "O" must NOT have been flushed while the user is still typing.
+        XCTAssertTrue(draft.hasPendingCommit)
         XCTAssertEqual(committedHistory, [])
         XCTAssertEqual(manager.config.hotspotSSID, "Phone")
 
@@ -732,7 +738,7 @@ final class SettingsPerformanceTests: XCTestCase {
         XCTAssertEqual(manager.config.hotspotSSID, "Phone")
         XCTAssertEqual(rechecks, 0)
 
-        try await Task.sleep(for: .milliseconds(160))
+        await draft.waitForPendingCommit()
         XCTAssertEqual(commits, ["Phone "])
         XCTAssertEqual(rechecks, 1, "deferred failover report must recheck when the edit commits")
     }
@@ -761,7 +767,7 @@ final class SettingsPerformanceTests: XCTestCase {
         }
         _ = try await secrets.load()
 
-        let draft = HotspotSSIDDraft(initial: manager.config.hotspotSSID, debounceDelay: .milliseconds(80))
+        let draft = HotspotSSIDDraft(initial: manager.config.hotspotSSID, debounceDelay: .milliseconds(400))
         var field = HotspotPasswordField()
         var deferredRechecks = 0
         var immediateRechecks = 0
@@ -783,6 +789,7 @@ final class SettingsPerformanceTests: XCTestCase {
 
         keychain.release()
         let outcome = await saving.value
+        XCTAssertTrue(draft.hasPendingCommit)
         draft.completeSave(outcome, hotspot: &field, services: services) { _ in immediateRechecks += 1 }
 
         XCTAssertEqual(outcome, .stored(.init(ssid: "Other Phone", password: "pw", removed: "Phone")))
@@ -792,7 +799,7 @@ final class SettingsPerformanceTests: XCTestCase {
         XCTAssertFalse(keychain.gaveUp)
 
         // Once the pending edit finishes debouncing, "Phone" commits and rechecks cleanly.
-        try await Task.sleep(for: .milliseconds(160))
+        await draft.waitForPendingCommit()
         XCTAssertEqual(manager.config.hotspotSSID, "Phone")
         XCTAssertEqual(deferredRechecks, 1)
     }
