@@ -6,10 +6,26 @@ let package = Package(
     platforms: [
         .macOS(.v26),
     ],
+    products: [
+        .executable(
+            name: "Insomnia",
+            targets: ["InsomniaMain"]
+        ),
+    ],
     targets: [
-        .executableTarget(
+        // Library target keeping the Insomnia module name so tests compile
+        // these files once instead of twice as a testable executable target.
+        .target(
             name: "Insomnia",
             path: "Sources/Insomnia",
+            swiftSettings: [
+                .swiftLanguageMode(.v6),
+            ]
+        ),
+        .executableTarget(
+            name: "InsomniaMain",
+            dependencies: ["Insomnia"],
+            path: "Sources/InsomniaMain",
             swiftSettings: [
                 .swiftLanguageMode(.v6),
             ]
@@ -22,7 +38,9 @@ let package = Package(
         ),
         .testTarget(
             name: "InsomniaTests",
-            dependencies: ["Insomnia", "InsomniaTestHome"],
+            // InsomniaMain keeps the Insomnia executable product built
+            // beside the test bundle for PackagingTests and ResumeFrozenCommandTests.
+            dependencies: ["Insomnia", "InsomniaMain", "InsomniaTestHome"],
             path: "Tests/InsomniaTests",
             swiftSettings: [
                 .swiftLanguageMode(.v6),
