@@ -118,6 +118,7 @@ final class RecoverySafetyTests: XCTestCase {
             let started = await start.value
 
             XCTAssertFalse(started)
+            XCTAssertNotNil(m.lastError, "the start was dropped without saying why")
             XCTAssertNil(m.session)
             XCTAssertNil(try h.store.loadSession())
             XCTAssertEqual(try h.store.loadState(), before)

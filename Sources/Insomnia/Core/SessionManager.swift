@@ -1485,7 +1485,7 @@ final class SessionManager {
         // could clear sleep disabled by someone else.
         guard !deadlinePassed(new) else {
             rollBackStart(journal: journalBefore, session: sessionBefore)
-            Log.info("start abandoned: deadline passed while arming the backstop")
+            fail("session not started: its time ran out while arming the recovery agent")
             return false
         }
 
