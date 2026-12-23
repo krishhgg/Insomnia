@@ -1,14 +1,25 @@
 import Foundation
+import IOKit
 
 /// The only two things Insomnia ever does as root, both through the four
 /// sudoers-allowed pmset commands written by install.sh.
 protocol SleepGuarding: Sendable {
     func setSleepDisabled(_ disabled: Bool) async throws
     func isSleepDisabled() async throws -> Bool
+    /// Fast read for `SessionManager.checkSleepHeld()`, which polls every
+    /// 30 s during a session and when the popover opens. Defaults to
+    /// `isSleepDisabled()`.
+    func isSleepDisabledForPoll() async throws -> Bool
     func setLowPowerMode(_ on: Bool) async throws
     /// Battery Low Power Mode as pmset reports it now. Throws when it cannot
     /// be read; callers must then not take ownership of the mode.
     func isLowPowerModeOn() async throws -> Bool
+}
+
+extension SleepGuarding {
+    func isSleepDisabledForPoll() async throws -> Bool {
+        try await isSleepDisabled()
+    }
 }
 
 struct SleepGuardError: Error, LocalizedError, Sendable {
@@ -42,6 +53,8 @@ struct SleepDisableRevertedError: Error, LocalizedError, Sendable {
 struct PmsetSleepGuard: SleepGuarding {
     static let sudo = "/usr/bin/sudo"
     static let pmset = "/usr/bin/pmset"
+    static let rootDomainService = "IOPMrootDomain"
+    static let rootDomainSleepDisabledKey = "SleepDisabled"
     /// pmset normally returns in well under a second; a hung powerd must not
     /// hang a quit or a lid action forever.
     static let timeout: TimeInterval = 20
@@ -66,6 +79,7 @@ struct PmsetSleepGuard: SleepGuarding {
     let settleDelay: TimeInterval
     let settleWait: @Sendable (TimeInterval) async throws -> Void
     let runner: CancellableCommand
+    let rootDomainSleepDisabled: @Sendable () -> Bool?
 
     init(
         sudo: String = Self.sudo,
@@ -74,7 +88,8 @@ struct PmsetSleepGuard: SleepGuarding {
         stopGrace: TimeInterval = Self.stopGrace,
         settle: TimeInterval = Self.settle,
         settleWait: @escaping @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
-        runner: CancellableCommand = CancellableCommand()
+        runner: CancellableCommand = CancellableCommand(),
+        rootDomainSleepDisabled: @escaping @Sendable () -> Bool? = PmsetSleepGuard.readRootDomainSleepDisabled
     ) {
         sudoPath = sudo
         pmsetPath = pmset
@@ -83,6 +98,7 @@ struct PmsetSleepGuard: SleepGuarding {
         settleDelay = settle
         self.settleWait = settleWait
         self.runner = runner
+        self.rootDomainSleepDisabled = rootDomainSleepDisabled
     }
 
     /// A disable that reads SleepDisabled 0 after `settle` throws
@@ -109,6 +125,43 @@ struct PmsetSleepGuard: SleepGuarding {
 
     func isSleepDisabled() async throws -> Bool {
         Self.parseSleepDisabled(try await pmsetG())
+    }
+
+    /// Reads `IOPMrootDomain`'s public `SleepDisabled` boolean property via
+    /// IOKit for the 30 s `checkSleepHeld()` poll, falling back to `pmset -g`
+    /// when `IOPMrootDomain` cannot be opened or the property is absent or not
+    /// a `CFBoolean`. A custom `pmsetPath` always uses the `pmset` subprocess
+    /// path so test doubles keep exercising `pmset` parsing directly.
+    func isSleepDisabledForPoll() async throws -> Bool {
+        if pmsetPath == Self.pmset, let disabled = rootDomainSleepDisabled() {
+            return disabled
+        }
+        return try await isSleepDisabled()
+    }
+
+    /// Queries the public `SleepDisabled` property on `IOPMrootDomain`.
+    /// Returns nil if the service is unavailable, the property is missing, or
+    /// its value is not an explicit `CFBoolean`.
+    static func readRootDomainSleepDisabled() -> Bool? {
+        guard let matching = IOServiceMatching(rootDomainService) else { return nil }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+        let property = IORegistryEntryCreateCFProperty(
+            service,
+            rootDomainSleepDisabledKey as CFString,
+            kCFAllocatorDefault,
+            0
+        )?.takeRetainedValue()
+        return decodeRootDomainSleepDisabled(property)
+    }
+
+    /// Accepts only an explicit `CFBoolean` (`kCFBooleanTrue` or
+    /// `kCFBooleanFalse`). Missing or non-boolean values (including integer
+    /// `CFNumber` and strings) return nil so the poll falls back to `pmset -g`.
+    static func decodeRootDomainSleepDisabled(_ value: CFTypeRef?) -> Bool? {
+        guard let value, CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
+        return CFEqual(value, kCFBooleanTrue)
     }
 
     /// `pmset -g` output; throws when pmset fails.

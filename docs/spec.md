@@ -136,8 +136,12 @@ recovery; newly written journals use `frozenProcesses`.
   surface the error. The
   journal and backstop always exist before sleep is disabled.
 - Sleep check during a session (`SessionManager.checkSleepHeld`, in every
-  style): `pmset -g` is read every 30 s, on the same timer as the
-  brightness sample, and when the popover opens. The read takes no lock.
+  style): `IOPMrootDomain`'s `SleepDisabled` boolean property is read via
+  IOKit every 30 s, on the same timer as the brightness sample, and when the
+  popover opens, falling back to `pmset -g` when the service or property is
+  absent or not a boolean. Privileged writes, start read-back, reconcile
+  restore checks, foreign-sleep rechecks, and Low Power Mode checks still use
+  `pmset`. The read takes no lock.
   When SleepDisabled reads 0 while the session holds sleep and nothing is
   ending it, the app takes the session lock, reads the journal from disk
   and the bit again, checks once more that nothing is ending the session,
