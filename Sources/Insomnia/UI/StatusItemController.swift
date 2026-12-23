@@ -36,6 +36,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     /// app delegate, which outlives any one status item.
     private let showSettings: () -> Void
     private let makeWidthWriter: WidthWriterFactory?
+    private let readReduceMotion: @MainActor () -> Bool
     private let playSessionSound: @MainActor (SessionSoundCue) -> Void
     /// Reads the lid from the registry before a sound plays (`playCue`):
     /// true is closed, nil is no lid. Tests pass their own.
@@ -179,6 +180,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         status: any StatusSource,
         showSettings: @escaping () -> Void,
         makeWidthWriter: WidthWriterFactory? = nil,
+        readReduceMotion: @escaping @MainActor () -> Bool = { Motion.reduceMotion },
         confirmRelaunch: (@MainActor (String) -> Bool)? = nil,
         clock: @escaping @Sendable () -> Date = { Date() },
         secrets: (any HotspotSecretStore)? = nil,
@@ -194,6 +196,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         self.status = status
         self.showSettings = showSettings
         self.makeWidthWriter = makeWidthWriter
+        self.readReduceMotion = readReduceMotion
         self.confirmRelaunch = confirmRelaunch ?? Self.askBeforeRelaunch
         self.clock = clock
         self.playSessionSound = playSessionSound
@@ -675,7 +678,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         button.sendAction(on: toButton ? [.leftMouseDown, .rightMouseDown] : [.leftMouseUp])
     }
 
-    private var reduceMotion: Bool { Motion.reduceMotion }
+    private var reduceMotion: Bool { readReduceMotion() }
 
     // MARK: Manager observation
 
