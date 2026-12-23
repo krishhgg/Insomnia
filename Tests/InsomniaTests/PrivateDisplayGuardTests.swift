@@ -3305,9 +3305,10 @@ final class OwedKeptClearQuitTests: XCTestCase {
         XCTAssertEqual(m.pendingEnd, .quit)
 
         try setJournalImmutable(false)
-        let retried = await m.end(reason: .user)
+        let retried = await m.end(reason: .quit)
 
         XCTAssertEqual(retried, .restored)
+        XCTAssertEqual(h.notifier.posts.last?.title, "Session restored")
         XCTAssertNil(try h.store.loadState()?.savedKeyboardBrightness)
         let relaunched = h.makeManager()
         await relaunched.reconcile()

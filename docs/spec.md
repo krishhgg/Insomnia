@@ -1334,6 +1334,9 @@ restored by backstop, sleep disabled by something other than Insomnia
 (reconcile step 3, once per launch), lid-close settings changed by the
 one-time update (section 10, once).
 
+Quit posts no end notification when there is no session in memory or on
+disk and the journal is clean, even if another app has disabled sleep.
+
 ### 10. Settings
 
 JSON at `~/Library/Application Support/Insomnia/config.json`, edited through a

@@ -290,7 +290,7 @@ Settings > General opens with the Menu bar picker: Pills (the default), Compact,
 - The same command with the app force-quit: the backstop does not take the lock until the command exits; the relaunch names the pid from `unfinished-command.json`, and at its next retry after the command exits (retries start 30 s after each refusal) resumes the session with its battery floors
 - A left-running `disablesleep 0` that exits 0: the end finishes without running it again
 - After that command exits: Low Power Mode ownership matches the mode, and a lid open made meanwhile is undone
-- `SleepDisabled 1` set by hand with no session: left alone and reported at launch, not cleared
+- With notifications enabled, no session and a clean journal, launch Insomnia with `SleepDisabled 1` set by hand. Check that it warns once, Quit posts no restore notice and `SleepDisabled` stays at 1. Undo the manual setting, then quit during an Insomnia session and check for "Session ended" and `SleepDisabled 0`.
 - A journal clear the backstop finishes: `chflags uchg` state.json, choose End (the menu shows "sleep restored but the journal entry could not be cleared"), `chflags nouchg`, wait for the next backstop run to log "journal cleared"; the next menu opening has no error line
 - Unreadable battery (IOKit miss) ends the session on a laptop after the second read; desktop unaffected
 - Settings battery menus keep the end floor below the Low Power Mode floor by moving the other menu
