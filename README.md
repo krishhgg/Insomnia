@@ -312,13 +312,19 @@ uninstaller undoes any open session first and stops if it can't.
 
 ## Development
 
+Use Xcode with Swift 6.2 or later on macOS 26 or later. Run this quick check
+from the repository root. It builds Insomnia without installing it.
+
 ```bash
-swift build
-swift test
+swift test -j 2 --filter 'TestIsolationTests|SessionCommandTests/testCommandsRunLikeTheirMenuActions'
 ```
 
-The tests use fakes and temporary folders, so they never change your power
-settings. See [Contributing](CONTRIBUTING.md), [Security reporting](SECURITY.md),
+One suite checks that app files stay in a temporary home. The other starts,
+extends and ends a session without changing your power settings.
+For a [broader local run](CONTRIBUTING.md#test-on-your-mac), skip the three
+UI and Keychain suites that run in hosted CI or an isolated macOS VM.
+
+See [Contributing](CONTRIBUTING.md), [Security reporting](SECURITY.md),
 [Release validation](docs/release-validation.md) and [Design notes](docs/spec.md).
 
 ## Star history

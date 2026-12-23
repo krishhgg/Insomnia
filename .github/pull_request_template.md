@@ -4,7 +4,8 @@
 
 ## How it was tested
 
-<!-- The tests you added or changed, and anything you ran by hand. -->
+<!-- What behavior did you check? Include tests you added or changed, commands
+and results, any manual checks, and what you skipped or couldn't run and why. -->
 
 ## Screenshots
 
