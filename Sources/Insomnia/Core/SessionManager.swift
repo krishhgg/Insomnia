@@ -3078,6 +3078,13 @@ final class SessionManager {
         }
     }
 
+    private func endAfterFailedResume() async {
+        // An end queued behind reconcile owns the restore and its notification.
+        // Leave the session in place so that end records its own reason.
+        guard endsRunning == 0 else { return }
+        _ = await performEnd(reason: .recoveryUnavailable)
+    }
+
     private func performReconcile() async {
         let now = clock()
         keptSessionFile = nil
@@ -3116,7 +3123,7 @@ final class SessionManager {
                 try await backstop.arm()
             } catch {
                 fail("could not arm recovery agent for the session on disk: \(error.localizedDescription); ending it")
-                _ = await performEnd(reason: .recoveryUnavailable)
+                await endAfterFailedResume()
                 return
             }
             if !state.sleepDisabledByUs {
@@ -3124,7 +3131,7 @@ final class SessionManager {
                     try journal { $0.sleepDisabledByUs = true }
                 } catch {
                     fail("could not journal sleep guard: \(error.localizedDescription); ending session")
-                    _ = await performEnd(reason: .recoveryUnavailable)
+                    await endAfterFailedResume()
                     return
                 }
             }
@@ -3142,7 +3149,7 @@ final class SessionManager {
                 return
             } catch {
                 fail("could not re-apply sleep guard: \(error.localizedDescription); ending session")
-                _ = await performEnd(reason: .recoveryUnavailable)
+                await endAfterFailedResume()
                 return
             }
             Log.info("reconcile: session valid until \(iso(s.endsAt))")
