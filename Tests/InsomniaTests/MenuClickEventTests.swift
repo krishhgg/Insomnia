@@ -296,6 +296,8 @@ final class MenuClickEventTests: XCTestCase {
         rig.host.rootView.pointerLocation = { .zero }
 
         await click(.leftMouseDown, .leftMouseUp, rig)
+        let started = await eventually { rig.manager.isActive }
+        XCTAssertTrue(started)
         await rig.controller.sessionRequest?.value
         let first = try XCTUnwrap(rig.h.store.loadSession())
         let span = first.endsAt.timeIntervalSince(first.startedAt)
@@ -305,6 +307,8 @@ final class MenuClickEventTests: XCTestCase {
         print("Minimal click recorded \(span) seconds, fake sleep disabled = \(rig.h.guardFake.sleepDisabled)")
 
         await click(.leftMouseDown, .leftMouseUp, rig)
+        let added = await eventually { rig.manager.session?.extensions == [60] }
+        XCTAssertTrue(added)
         await rig.controller.sessionRequest?.value
         let extended = try XCTUnwrap(rig.h.store.loadSession())
         XCTAssertEqual(extended.startedAt, first.startedAt)
