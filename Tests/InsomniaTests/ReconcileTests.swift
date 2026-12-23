@@ -248,6 +248,41 @@ final class ReconcileTests: XCTestCase {
         }
     }
 
+    func testAnEndDuringAResumeWithAnUnreadableSleepSettingReportsOnlyTheReason() async throws {
+        for reason in [EndReason.user, .quit] {
+            h.home.destroy()
+            h = Harness()
+            h.guardFake.sleepDisabled = true
+            h.guardFake.throwOnLockedRead = true
+            let gate = AsyncGate()
+            h.backstop.armGate = gate
+            let m = h.makeManager()
+
+            let outcome = try await quitDuringReconcile(at: gate, reason: reason, fails: false, manager: m)
+
+            XCTAssertEqual(outcome, .restored)
+            XCTAssertNil(try h.store.loadState())
+            XCTAssertEqual(h.guardFake.calls, ["pmset -g"])
+            XCTAssertTrue(h.guardFake.sleepDisabled)
+            XCTAssertNil(m.foreignSleepWarning)
+            XCTAssertEqual(h.notifier.posts.map(\.title), ["Session ended"])
+            XCTAssertEqual(h.notifier.posts.map(\.body), [reason == .quit ? "Insomnia quit." : "Ended by you."])
+            let log = try String(contentsOf: h.home.paths.logFile, encoding: .utf8)
+            XCTAssertTrue(log.contains("reconcile: sleep check failed: `pmset -g` failed with status 1: pmset: read failed"))
+
+            if reason == .user {
+                // A later recovery can confirm that sleep is enabled.
+                h.guardFake.throwOnLockedRead = false
+                h.guardFake.sleepDisabled = false
+                let next = AsyncGate()
+                h.backstop.armGate = next
+                _ = try await quitDuringReconcile(at: next, fails: false, manager: m)
+                XCTAssertEqual(h.guardFake.calls, ["pmset -g", "pmset -g"])
+                XCTAssertEqual(h.notifier.posts.last?.body, "Insomnia quit. Sleep is back to normal.")
+            }
+        }
+    }
+
     func testAnOldWarningDoesNotHideANormalEndAfterSleepIsEnabled() async throws {
         for claimed in [false, true] {
             h.home.destroy()
@@ -276,7 +311,8 @@ final class ReconcileTests: XCTestCase {
     }
 
     func testForeignSleepWarningKeepsTheFailedRestoreAndItsRetryVisible() async throws {
-        for (retry, armed) in [(EndReason.user, false), (.quit, false), (.quit, true)] {
+        for (retry, armed, readFails) in [(EndReason.user, false, false), (.quit, false, false), (.quit, true, false),
+                                         (.user, false, true), (.quit, true, true)] {
             h.home.destroy()
             h = Harness()
             var state = RuntimeState()
@@ -285,6 +321,7 @@ final class ReconcileTests: XCTestCase {
             h.guardFake.lowPowerOn = true
             h.guardFake.throwOn = ["lowpowermode 0"]
             h.guardFake.sleepDisabled = true
+            h.guardFake.throwOnLockedRead = readFails
             let gate = AsyncGate()
             h.backstop.armGate = gate
             h.backstop.failArm = !armed
@@ -295,7 +332,8 @@ final class ReconcileTests: XCTestCase {
             XCTAssertEqual(outcome, .incomplete(agentArmed: armed))
             XCTAssertEqual(m.pendingEnd, armed ? nil : .quit)
             XCTAssertEqual(try h.store.loadState(), state)
-            XCTAssertEqual(h.notifier.posts.map(\.title), [SessionManager.foreignSleepTitle, SessionManager.incompleteTitle])
+            let warnings = readFails ? [] : [SessionManager.foreignSleepTitle]
+            XCTAssertEqual(h.notifier.posts.map(\.title), warnings + [SessionManager.incompleteTitle])
             let body = try XCTUnwrap(h.notifier.posts.last).body
             XCTAssertTrue(body.contains(armed ? "could not clear low power mode" : "fake launchd refused"), body)
             XCTAssertTrue(body.contains(armed ? "The recovery agent retries every minute." : "Insomnia retries in 60 s"), body)

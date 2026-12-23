@@ -580,6 +580,9 @@ final class SessionManager {
     /// A timer retry can find the sleep claim gone because the first
     /// attempt restored it. Keep that distinction for the notification.
     @ObservationIgnored private var timerExpiredWithoutSleepClaim = false
+    /// The queued end and its retries cannot promise normal sleep after a
+    /// failed read. A failed read alone is no reason to warn about another tool.
+    @ObservationIgnored private var queuedSleepCheckFailed = false
     /// Ends running now: `end` from the request until it returns, and
     /// `performEnd` for the callers that run it directly. Observed, for
     /// `isEnding`.
@@ -1526,6 +1529,7 @@ final class SessionManager {
         // external display, and nothing has been done for a close.
         countdownPaused = clamshell() == true && !lidAtDesk()
         foreignSleepWarning = nil
+        queuedSleepCheckFailed = false
         sleepNotHeld = false
         announcedSleepNotHeld = false
         Log.info("session started until \(iso(new.endsAt)) (\(Int(duration))s requested)")
@@ -1883,8 +1887,8 @@ final class SessionManager {
         // A pending end can finish after the command cleared the last
         // journal entry. A fresh Quit still needs work of its own to report.
         let retrying = pendingEnd != nil && reason != .quit
-        let endingWithWarning = (reason == .user || reason == .quit || reason == .timer)
-            && !state.sleepDisabledByUs && foreignSleepWarning != nil
+        let omitSleep = (reason == .user || reason == .quit || reason == .timer)
+            && !state.sleepDisabledByUs && (foreignSleepWarning != nil || queuedSleepCheckFailed)
             && (had || retrying || state != .clean || store.sessionEntryExists())
         // Why session.json is still in place when a relaunch could act on
         // it; the end is then retried and quit refused.
@@ -2001,7 +2005,7 @@ final class SessionManager {
             // from `end()` is harmless).
             if !agentCanFinish { scheduleEndRetry(reason) }
             return .incomplete(agentArmed: agentCanFinish)
-        } else if endingWithWarning || (reason == .timer && timerExpiredWithoutSleepClaim) {
+        } else if omitSleep || (reason == .timer && timerExpiredWithoutSleepClaim) {
             notifier.post(title: "Session ended", body: endBody(reason, waiting: waiting, omitSleep: true))
             return .restored
         }
@@ -2238,6 +2242,7 @@ final class SessionManager {
             do {
                 try await sleepGuard.setSleepDisabled(false)
                 foreignSleepWarning = nil
+                queuedSleepCheckFailed = false
                 clearUndone("sleep restored") { $0.sleepDisabledByUs = false }
                 Log.info("sleep restored")
             } catch let still as CommandStillRunningError {
@@ -3149,6 +3154,7 @@ final class SessionManager {
                 foreignSleepWarning = nil
             }
         } catch {
+            queuedSleepCheckFailed = true
             Log.error("reconcile: sleep check failed: \(error.localizedDescription)")
         }
     }
@@ -3186,6 +3192,7 @@ final class SessionManager {
             // sleep. Any failure ends the session rather than holding sleep
             // with nothing guaranteed to release it.
             session = s
+            queuedSleepCheckFailed = false
             do {
                 try await backstop.arm()
             } catch {
@@ -3588,6 +3595,7 @@ final class SessionManager {
         }
         guard foreignSleepWarning != nil else { return }
         foreignSleepWarning = nil
+        queuedSleepCheckFailed = false
         Log.info("SleepDisabled reads 0 again; foreign sleep warning cleared")
     }
 
