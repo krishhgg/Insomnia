@@ -80,13 +80,14 @@ gate() {
 # newest <gate> <field>: that field of the newest merge-gate/<gate> status on
 # the head, or none.
 newest() {
-  cat "$dir/commits_${HEAD_SHA}_statuses".*json | jq -rs --arg c "merge-gate/$1" --arg f "$2" \
-    '[.[][] | select(.context == $c)] | max_by(.id) | if . == null then "none" else (.[$f] // "none") end'
+  jq -rs --arg c "merge-gate/$1" --arg f "$2" \
+    '[.[][] | select(.context == $c)] | max_by(.id) | if . == null then "none" else (.[$f] // "none") end' \
+    "$dir/commits_${HEAD_SHA}_statuses".*json
 }
 
 # posts [gate]: how many statuses the last run posted, for one gate or all.
 posts() {
-  awk -F '\t' -v c="merge-gate/${1:-}" '$3 == c || c == "merge-gate/"' "$dir/posts" | wc -l | tr -d ' '
+  awk -F '\t' -v c="merge-gate/${1:-}" '$3 == c || c == "merge-gate/" { n++ } END { print n + 0 }' "$dir/posts"
 }
 
 # calls <lines>: the gh pr and gh workflow commands the last run gave, one
@@ -189,7 +190,7 @@ label_events() {
 # changed <file>...: the files the head changes against main.
 changed() {
   printf '%s\n' "$@" | jq -R . |
-    jq -s '{files: map({filename: ., status: "modified", changes: 2, patch: "@@ -1 +1 @@\n-old\n+new"})}' |
+    jq -s --arg base "$MAIN_SHA" '{base_commit: {sha: $base}, files: map({filename: ., status: "modified", changes: 2, patch: "@@ -1 +1 @@\n-old\n+new"})}' |
     json "compare_main...$HEAD_SHA"
 }
 
@@ -383,26 +384,59 @@ test_package_swift_is_config_and_needs_evidence() {
   gate evidence pending
 }
 
-test_files_that_steer_checks_are_config() {
-  local f
-  for f in Sources/Insomnia/Core/.greptile/config.json greptile.json docs/greptile.json Package@swift-6.swift \
-    scripts/check-lid-simulation-gate.sh .shellcheckrc scripts/.shellcheckrc zizmor.yml zizmor.yaml \
-    .gitignore .github/.gitignore docs/.ignore .ignore .gitattributes Sources/.gitattributes \
-    package@swift-6.swift PACKAGE.SWIFT Scripts/Check-Lid-Simulation-Gate.sh .GitHub/workflows/ci.yml \
-    "$(printf '\305\277cripts/check-lid-simulation-gate.sh')" "$(printf 'Package.\305\277wift')" \
-    "$(printf 'docs/caf\303\251.md')" Makefile notes.txt AGENTS.md docs/AGENTS.md skills/x/claude.md \
-    docs/Gemini.md Tests/InsomniaTests/.hidden.swift Tests/InsomniaTests/fixture.json Resources/run.sh \
-    Sources/Insomnia/data.json scripts/lib/x.sh Plugins/Lint/plugin.swift docs/run.sh \
-    CONTRIBUTING.md SECURITY.md security.md docs/CLAUDE.local.md \
-    docs/AGENTS.override.md scripts/backstop.SH scripts/Install.Sh Sources/Insomnia/App.SWIFT \
-    sources/Insomnia/App.swift Tests/InsomniaTests/AppTests.Swift tests/InsomniaTests/AppTests.swift \
-    Docs/install.md docs/Shot.PNG Resources/AppIcon.ICNS resources/Info.plist Skills/x/SKILL.md \
-    Readme.md README.MD License docs/shot.png docs/shot.jpg docs/shot.gif Resources/AppIcon.icns \
-    Resources/AppIcon-1024.png; do
+run_config_slice() {
+  local dir=$1 out='' failed=no w=$2 step=$3 i f
+  shift 3
+  local paths=("$@")
+  cp -R "$tmp/baseline" "$dir"
+  for ((i = w; i < ${#paths[@]}; i += step)); do
+    f=${paths[$i]}
     changed "$f"
     run 0 evaluate 5
     [ "$(newest config state)" = pending ] || fail "$f does not count as config"
   done
+  [ "$failed" = no ]
+}
+
+test_files_that_steer_checks_are_config() {
+  local paths=(
+    Sources/Insomnia/Core/.greptile/config.json greptile.json docs/greptile.json Package@swift-6.swift
+    scripts/check-lid-simulation-gate.sh .shellcheckrc scripts/.shellcheckrc zizmor.yml zizmor.yaml
+    .gitignore .github/.gitignore docs/.ignore .ignore .gitattributes Sources/.gitattributes
+    package@swift-6.swift PACKAGE.SWIFT Scripts/Check-Lid-Simulation-Gate.sh .GitHub/workflows/ci.yml
+    "$(printf '\305\277cripts/check-lid-simulation-gate.sh')" "$(printf 'Package.\305\277wift')"
+    "$(printf 'docs/caf\303\251.md')" Makefile notes.txt AGENTS.md docs/AGENTS.md skills/x/claude.md
+    docs/Gemini.md Tests/InsomniaTests/.hidden.swift Tests/InsomniaTests/fixture.json Resources/run.sh
+    Sources/Insomnia/data.json scripts/lib/x.sh Plugins/Lint/plugin.swift docs/run.sh
+    CONTRIBUTING.md SECURITY.md security.md docs/CLAUDE.local.md
+    docs/AGENTS.override.md scripts/backstop.SH scripts/Install.Sh Sources/Insomnia/App.SWIFT
+    sources/Insomnia/App.swift Tests/InsomniaTests/AppTests.Swift tests/InsomniaTests/AppTests.swift
+    Docs/install.md docs/Shot.PNG Resources/AppIcon.ICNS resources/Info.plist Skills/x/SKILL.md
+    Readme.md README.MD License docs/shot.png docs/shot.jpg docs/shot.gif Resources/AppIcon.icns
+    Resources/AppIcon-1024.png
+  )
+  local sub_jobs=$JOBS
+  if [ "$sub_jobs" -gt 8 ]; then
+    sub_jobs=8
+  fi
+  if [ "$sub_jobs" -gt "${#paths[@]}" ]; then
+    sub_jobs=${#paths[@]}
+  fi
+  local base_dir=$dir w pid sub_failed=no
+  local pids=()
+  for ((w = 0; w < sub_jobs; w++)); do
+    run_config_slice "$base_dir/sub_$w" "$w" "$sub_jobs" "${paths[@]}" >"$base_dir/sub_$w.out" 2>&1 &
+    pids+=("$!")
+  done
+  for pid in "${pids[@]}"; do
+    wait "$pid" || sub_failed=yes
+  done
+  for ((w = 0; w < sub_jobs; w++)); do
+    cat "$base_dir/sub_$w.out"
+  done
+  if [ "$sub_failed" = yes ]; then
+    failed=yes
+  fi
 }
 
 test_only_kinds_no_check_reads_skip_config() {
@@ -1085,25 +1119,110 @@ test_merge_refuses_what_check_refuses() {
   calls ""
 }
 
+test_list=()
 if [ $# -gt 0 ]; then
-  tests=$(printf 'test_%s\n' "$@")
+  for arg in "$@"; do
+    test_list+=("test_$arg")
+  done
 else
-  tests=$(declare -F | sed -n 's/^declare -f \(test_.*\)$/\1/p')
+  while IFS= read -r t; do
+    [ -n "$t" ] && test_list+=("$t")
+  done < <(declare -F | sed -n 's/^declare -f \(test_.*\)$/\1/p')
 fi
-passed=0 failures=0
-for t in $tests; do
-  current=${t#test_}
-  dir=$tmp/$current
-  mkdir "$dir"
-  out='' login=$BOT actions=true failed=no
-  baseline
+
+JOBS=${MERGE_GATE_TEST_JOBS:-}
+if [ -z "$JOBS" ]; then
+  JOBS=$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
+fi
+case $JOBS in
+  '' | *[!0-9]* | 0) JOBS=4 ;;
+esac
+if [ "$JOBS" -gt 12 ]; then
+  JOBS=12
+fi
+
+dir=$tmp/baseline
+mkdir "$dir"
+baseline
+
+mkdir "$tmp/claim" "$tmp/out" "$tmp/status"
+
+claim_order=()
+for i in "${!test_list[@]}"; do
+  if [ "${test_list[$i]}" = test_files_that_steer_checks_are_config ]; then
+    claim_order+=("$i")
+  fi
+done
+for i in "${!test_list[@]}"; do
+  if [ "${test_list[$i]}" != test_files_that_steer_checks_are_config ]; then
+    claim_order+=("$i")
+  fi
+done
+
+run_single_test() {
+  local idx=$1 t=$2
+  local current=${t#test_}
+  local dir=$tmp/${idx}_${current}
+  local out='' login=$BOT actions=true failed=no
+  cp -R "$tmp/baseline" "$dir"
   "$t"
   if [ "$failed" = no ]; then
     echo "ok   $current"
+    return 0
+  fi
+  return 1
+}
+
+run_worker() {
+  local idx t rc
+  for idx in "${claim_order[@]}"; do
+    [ -d "$tmp/claim/$idx" ] && continue
+    mkdir "$tmp/claim/$idx" 2>/dev/null || continue
+    t=${test_list[$idx]}
+    set +e
+    (
+      set -euo pipefail
+      run_single_test "$idx" "$t"
+    ) >"$tmp/out/$idx" 2>&1
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ]; then
+      echo ok >"$tmp/status/$idx"
+    else
+      echo fail >"$tmp/status/$idx"
+    fi
+  done
+}
+
+workers=$JOBS
+if [ "$workers" -gt "${#test_list[@]}" ]; then
+  workers=${#test_list[@]}
+fi
+worker_pids=()
+for ((w = 0; w < workers; w++)); do
+  run_worker &
+  worker_pids+=("$!")
+done
+worker_failed=0
+if [ ${#worker_pids[@]} -gt 0 ]; then
+  for pid in "${worker_pids[@]}"; do
+    wait "$pid" || worker_failed=1
+  done
+fi
+
+passed=0 failures=0
+for i in "${!test_list[@]}"; do
+  if [ -f "$tmp/out/$i" ]; then
+    cat "$tmp/out/$i"
+  fi
+  if [ -f "$tmp/status/$i" ] && [ "$(cat "$tmp/status/$i")" = ok ]; then
     passed=$((passed + 1))
   else
+    if [ ! -f "$tmp/out/$i" ]; then
+      echo "FAIL ${test_list[$i]#test_}: did not run"
+    fi
     failures=$((failures + 1))
   fi
 done
 echo "$passed passed, $failures failed ($BASH $BASH_VERSION)"
-[ "$failures" -eq 0 ]
+[ "$failures" -eq 0 ] && [ "$worker_failed" -eq 0 ]

@@ -30,6 +30,8 @@ set -euo pipefail
 
 dir=${FAKE_GH_DIR:?}
 login=${FAKE_GH_LOGIN:-github-actions[bot]}
+derived=''
+trap '[ -z "$derived" ] || rm -f "$derived"' EXIT
 
 fail() {
   echo "fake gh: $*" >&2
@@ -89,18 +91,20 @@ if [ "$path" = graphql ]; then
     *) fail "unexpected GraphQL query: $query" ;;
   esac
 else
-  key=$(printf '%s' "$path" | tr / _)
+  key=${path//\//_}
 fi
 
-# The page files for a key, first page first.
-pages() {
+# Collect the page files for a key, first page first, into page_files.
+page_files=()
+collect_pages() {
   local n=1
+  page_files=()
   if [ -f "$dir/$1.json" ]; then
-    echo "$dir/$1.json"
+    page_files=("$dir/$1.json")
     return 0
   fi
   while [ -f "$dir/$1.$n.json" ]; do
-    echo "$dir/$1.$n.json"
+    page_files+=("$dir/$1.$n.json")
     n=$((n + 1))
   done
 }
@@ -113,16 +117,27 @@ if [ "$method" = POST ]; then
   [ ! -f "$dir/post.fail" ] || fail "post refused"
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$sha" "$login" "$context" "$state" "$description" "$target_url" >>"$dir/posts"
   key=commits_${sha}_statuses
-  first=$(pages "$key" | sed -n 1p)
-  if [ -z "$first" ]; then
+  collect_pages "$key"
+  if [ ${#page_files[@]} -eq 0 ]; then
     first=$dir/$key.json
     echo '[]' >"$first"
+    page_files=("$first")
+  else
+    first=${page_files[0]}
   fi
-  next=$(pages "$key" | while IFS= read -r p; do cat "$p"; done | jq -s '[.[][].id] | (max // 0) + 1')
-  jq --argjson id "$next" --arg login "$login" --arg context "$context" --arg state "$state" \
-    --arg description "$description" --arg url "$target_url" \
-    '[{id: $id, context: $context, state: $state, creator: {login: $login}, description: $description,
-       target_url: (if $url == "" then null else $url end)}] + .' "$first" >"$first.new"
+  if [ ${#page_files[@]} -eq 1 ]; then
+    jq --arg login "$login" --arg context "$context" --arg state "$state" \
+      --arg description "$description" --arg url "$target_url" \
+      '([.[].id] | (max // 0) + 1) as $id
+       | [{id: $id, context: $context, state: $state, creator: {login: $login}, description: $description,
+           target_url: (if $url == "" then null else $url end)}] + .' "$first" >"$first.new"
+  else
+    next=$(jq -s '[.[][].id] | (max // 0) + 1' "${page_files[@]}")
+    jq --argjson id "$next" --arg login "$login" --arg context "$context" --arg state "$state" \
+      --arg description "$description" --arg url "$target_url" \
+      '[{id: $id, context: $context, state: $state, creator: {login: $login}, description: $description,
+         target_url: (if $url == "" then null else $url end)}] + .' "$first" >"$first.new"
+  fi
   mv "$first.new" "$first"
   echo '{}'
   exit 0
@@ -130,23 +145,27 @@ fi
 
 [ "$method" = GET ] || fail "unexpected method $method"
 [ ! -f "$dir/$key.fail" ] || fail "reading $key failed"
-files=$(pages "$key")
+collect_pages "$key"
 # A commit's combined status holds the newest status for each context
 # among the commit's statuses, as GitHub works it out; contexts match in
 # any case.
 case $key in
   commits_*_status)
-    if [ -z "$files" ]; then
-      files=$dir/$key.derived
-      pages "${key}es" | while IFS= read -r p; do
-        cat "$p"
-      done | jq -s '{statuses: ([.[][]] | group_by(.context | ascii_downcase) | map(max_by(.id)))}' >"$files"
+    if [ ${#page_files[@]} -eq 0 ]; then
+      collect_pages "${key}es"
+      derived=$dir/$key.derived.$$
+      if [ ${#page_files[@]} -gt 0 ]; then
+        jq -s '{statuses: ([.[][]] | group_by(.context | ascii_downcase) | map(max_by(.id)))}' "${page_files[@]}" >"$derived"
+      else
+        echo '{"statuses":[]}' >"$derived"
+      fi
+      page_files=("$derived")
     fi
     ;;
 esac
-[ -n "$files" ] || fail "no fixture for $key"
+[ ${#page_files[@]} -gt 0 ] || fail "no fixture for $key"
 if [ "$paginate" = no ]; then
-  files=$(printf '%s\n' "$files" | sed -n 1p)
+  page_files=("${page_files[0]}")
 elif [ "$graphql" = yes ]; then
   case $query in
     *"\$endCursor"*) ;;
@@ -154,22 +173,22 @@ elif [ "$graphql" = yes ]; then
   esac
   case $query in
     *pageInfo*) ;;
-    *) files=$(printf '%s\n' "$files" | sed -n 1p) ;;
+    *) page_files=("${page_files[0]}") ;;
   esac
 fi
-while IFS= read -r p; do
+last=$((${#page_files[@]} - 1))
+for idx in "${!page_files[@]}"; do
+  p=${page_files[$idx]}
   if [ -n "$filter" ]; then
     jq -r "$filter" "$p" || fail "jq failed on $p"
   else
     cat "$p"
   fi
-  if [ "$graphql" = yes ] &&
+  if [ "$graphql" = yes ] && [ "$idx" -lt "$last" ] &&
     [ "$(jq '[.. | objects | select(has("hasNextPage")) | .hasNextPage][0] // false' "$p")" != true ]; then
     break
   fi
-done <<EOF2
-$files
-EOF2
+done
 
 cur=$dir/$key
 while [ -f "$cur.then.json" ]; do
