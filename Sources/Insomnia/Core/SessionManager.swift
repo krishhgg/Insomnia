@@ -110,6 +110,11 @@ final class SessionManager {
     var config: Config {
         didSet {
             if config.floorInputs != oldValue.floorInputs { floorInputsChanged?() }
+            let newHotspot = HotspotSSID.normalized(config.hotspotSSID)
+            let oldHotspot = HotspotSSID.normalized(oldValue.hotspotSSID)
+            if !newHotspot.utf8.elementsEqual(oldHotspot.utf8) {
+                HotspotSpellingCache.shared.syncConfiguredSSID(newHotspot)
+            }
         }
     }
     /// Minute-granularity remaining time for the popover ("2h 14m").
