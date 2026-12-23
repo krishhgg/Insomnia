@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 /// Writes the shell scripts tests author: fakes of system tools, stand-in
@@ -51,18 +52,46 @@ enum TestScripts {
         lock.lock()
         defer { lock.unlock() }
         let fm = FileManager.default
-        guard !fm.fileExists(atPath: copy.path) else { return }
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        // Coordinate across concurrent xctest worker processes so index.tsv
+        // is never truncated or duplicated.
+        let lockPath = dir.appendingPathComponent(".dump.lock").path
+        let lockFD = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard lockFD >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer {
+            _ = flock(lockFD, LOCK_UN)
+            close(lockFD)
+        }
+        while flock(lockFD, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+
+        guard !fm.fileExists(atPath: copy.path) else { return }
         // The index line goes first: a copy the index does not name would
         // never be linted, while an index line with no copy fails the lint.
-        let index = dir.appendingPathComponent("index.tsv")
-        if !fm.fileExists(atPath: index.path) {
-            try Data().write(to: index)
+        let indexPath = dir.appendingPathComponent("index.tsv").path
+        let indexFD = open(indexPath, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0o644)
+        guard indexFD >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
-        let handle = try FileHandle(forWritingTo: index)
-        defer { try? handle.close() }
-        try handle.seekToEnd()
-        try handle.write(contentsOf: Data("\(copy.lastPathComponent)\t\(source)\n".utf8))
+        defer { close(indexFD) }
+        let entry = Data("\(copy.lastPathComponent)\t\(source)\n".utf8)
+        try entry.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var written = 0
+            while written < rawBuf.count {
+                let n = Darwin.write(indexFD, base.advanced(by: written), rawBuf.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                written += n
+            }
+        }
         try lintable.write(to: copy, atomically: true, encoding: .utf8)
     }
 }
