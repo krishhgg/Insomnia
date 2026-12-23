@@ -15,11 +15,17 @@ swift test -j 2 --filter 'TestIsolationTests|SessionCommandTests/testCommandsRun
 ```
 
 For a broader run on your Mac, skip these three suites. Leave them to
-hosted CI or an isolated macOS VM.
+hosted CI or an isolated macOS VM. Run it from a normal terminal, because
+tests that use `sandbox-exec` can fail inside another sandbox.
 
 ```sh
 swift test -j 2 --skip 'UIStatusTests|UIStartupTests|KeychainStoreTests'
 ```
+
+This run still opens windows and menu bar items, and they can take keyboard
+focus. Don't type in other apps until it finishes. `SettingsTests` also
+registers a throwaway app with Launch Services, then unregisters and
+deletes it.
 
 Read the XCTest results. For the quick check, look for `TestIsolationTests`
 and `testCommandsRunLikeTheirMenuActions` to pass. A filter can exit
@@ -52,18 +58,19 @@ for which changes need a report on the exact commit.
 
 ## Continuous integration
 
-GitHub-hosted CI runs the full suite on macOS 26 and 27 for every pull request
-and push to main. If you open a pull request from a fork as an external
-contributor, the owner must approve the run first. Forks skip the optional
-[Mac mini VM job](docs/mac-mini-ci.md).
+GitHub-hosted CI runs the full suite on macOS for every pull request and push
+to main. [The required checks](#how-a-pull-request-merges) name each version.
+If you open a pull request from a fork as an external contributor, the owner
+must approve the run first. The [Mac mini VM workflow](docs/mac-mini-ci.md)
+is optional and isn't a required check.
 
-Each hosted macOS job parses `scripts/*.sh` with `/bin/bash -n` under the
-system bash 3.2 and greps them for bash 4 builtins and expansions
-(`mapfile`, `declare -A`, `${x,,}`), because the LaunchAgent, install.sh and
-uninstall.sh run under 3.2 and ShellCheck on Linux does not catch those.
-Before `swift test`, each job builds the release with
+A hosted macOS job parses `scripts/*.sh` and `.github/scripts/*.sh` with
+`/bin/bash -n` under the system bash 3.2 and greps them for bash 4 builtins
+and expansions (`mapfile`, `declare -A`, `${x,,}`), because the LaunchAgent,
+install.sh and uninstall.sh run under 3.2 and ShellCheck on Linux does not
+catch those. Before `swift test`, the job builds the release with
 `-Xswiftc -warnings-as-errors`, so a compiler warning fails the build.
-Two Linux jobs run ShellCheck over `scripts/` and
+Linux jobs run ShellCheck over `scripts/` and
 `.github/scripts/` and actionlint plus zizmor over `.github/workflows`. The
 Codex bot (the ChatGPT Codex connector) reviews a pull request when it opens
 or is marked ready for review. A push does not start a new review, so after
