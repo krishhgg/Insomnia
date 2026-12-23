@@ -1,6 +1,8 @@
+import CoreWLAN
 import Foundation
 import Network
 import Security
+import SystemConfiguration
 
 // MARK: - Pure state machine (spec section 7)
 
@@ -97,6 +99,267 @@ enum HardwarePortsParser {
         guard let range = line.range(of: "Current Wi-Fi Network:") else { return nil }
         let ssid = line[range.upperBound...].trimmingCharacters(in: .whitespaces)
         return ssid.isEmpty ? nil : ssid
+    }
+}
+
+/// Native Wi-Fi interface discovery and SSID lookup via CoreWLAN and
+/// SystemConfiguration on a dedicated serial queue (off `@MainActor` and off
+/// the cooperative thread pool), with cached interface name and fallback to
+/// `/usr/sbin/networksetup` whenever CoreWLAN returns `nil`.
+final class WiFiStatusReader: @unchecked Sendable {
+    enum NativeSSIDResult: Sendable, Equatable {
+        /// CoreWLAN returned a non-empty SSID (and optionally the resolved interface name).
+        case ssid(String, interface: String?)
+        /// CoreWLAN returned nil/empty SSID on a known Wi-Fi interface; fall back to `networksetup`.
+        case fallback(interface: String)
+        /// Neither CoreWLAN nor SystemConfiguration found a Wi-Fi interface; fall back to `networksetup`.
+        case noInterface
+    }
+
+    typealias NativeInterfaceDiscoverer = @Sendable () -> String?
+    typealias NativeSSIDReader = @Sendable (_ cachedInterface: String?) -> NativeSSIDResult
+    typealias CommandRunner = @Sendable (_ arguments: [String]) async throws -> ShellResult
+
+    private let queue = DispatchQueue(label: "com.kgarg.insomnia.wifi-status")
+    private let lock = NSLock()
+    private var _cachedInterface: String?
+    private var _nextGeneration: UInt64 = 0
+    private var _cachedInterfaceGeneration: UInt64 = 0
+    private let discoverInterface: NativeInterfaceDiscoverer
+    private let readNativeSSID: NativeSSIDReader
+    private let runNetworksetup: CommandRunner
+
+    var cachedInterface: String? {
+        lock.withLock { _cachedInterface }
+    }
+
+    init(
+        initialInterface: String? = nil,
+        discoverInterface: @escaping NativeInterfaceDiscoverer = WiFiStatusReader.systemDiscoverInterface,
+        readNativeSSID: @escaping NativeSSIDReader = WiFiStatusReader.systemReadNativeSSID,
+        runNetworksetup: @escaping CommandRunner = WiFiStatusReader.systemRunNetworksetup
+    ) {
+        self._cachedInterface = initialInterface
+        self.discoverInterface = discoverInterface
+        self.readNativeSSID = readNativeSSID
+        self.runNetworksetup = runNetworksetup
+    }
+
+    func invalidateCachedInterface(ifMatching expected: String? = nil) {
+        invalidateCachedInterface(ifMatching: expected, generation: nil)
+    }
+
+    /// Resolve and cache the Wi-Fi BSD interface name (e.g. `"en0"`).
+    /// Checks the cache, then CoreWLAN / `SCNetworkInterfaceCopyAll()`, and
+    /// falls back to `networksetup -listallhardwareports` only when both
+    /// native paths return `nil`.
+    func resolveInterface() async -> String? {
+        await resolveInterfaceWithGeneration()?.interface
+    }
+
+    /// Like `resolveInterface()`, returning the reader generation at which the
+    /// interface was confirmed (preserving the original generation on cache
+    /// hits so a cache read never outranks an in-flight rediscovery).
+    func resolveInterfaceWithGeneration() async -> (interface: String, generation: UInt64)? {
+        if let cached = cachedInterfaceSnapshot() { return cached }
+        let generation = nextGeneration()
+        let native = await onQueue { [discoverInterface] in discoverInterface() }
+        if let native, !native.isEmpty {
+            setCachedInterface(native, generation: generation)
+            return (native, generation)
+        }
+        guard !Task.isCancelled else { return nil }
+        guard let discovered = await discoverInterfaceViaNetworksetup(generation: generation) else { return nil }
+        return (discovered, generation)
+    }
+
+    /// Current Wi-Fi SSID, or `nil` when unassociated or unavailable.
+    func currentSSID() async -> String? {
+        await readSSID().ssid
+    }
+
+    /// Current Wi-Fi SSID along with any confirmed interface name and the
+    /// monotonic reader generation for ordering driver updates.
+    func readSSID(preferredInterface: String? = nil) async -> (ssid: String?, interface: String?, generation: UInt64) {
+        let generation = nextGeneration()
+        let hint = cachedInterface ?? preferredInterface
+        let native = await onQueue { [readNativeSSID] in readNativeSSID(hint) }
+        var targetInterface: String?
+        switch native {
+        case let .ssid(ssid, iface):
+            if let iface, !iface.isEmpty {
+                setCachedInterface(iface, generation: generation)
+                return (ssid, iface, generation)
+            }
+            if let hint {
+                invalidateCachedInterface(ifMatching: hint, generation: generation)
+            }
+            return (ssid, nil, generation)
+        case let .fallback(iface):
+            cacheInterfaceIfDifferent(iface, generation: generation)
+            targetInterface = iface
+        case .noInterface:
+            if let hint {
+                invalidateCachedInterface(ifMatching: hint, generation: generation)
+            }
+            targetInterface = nil
+        }
+
+        // CoreWLAN returned nil (e.g. Location denied or Wi-Fi disconnected)
+        // or found no interface: fall back to `/usr/sbin/networksetup` so
+        // behavior matches `main` and preserves `WiFiStatusName` labels.
+        guard !Task.isCancelled else { return (nil, nil, generation) }
+        var discoveredFromNetworksetup = false
+        if targetInterface == nil {
+            targetInterface = await discoverInterfaceViaNetworksetup(generation: generation)
+            discoveredFromNetworksetup = true
+        }
+        guard let iface = targetInterface else { return (nil, nil, generation) }
+
+        do {
+            let result = try await runNetworksetup(["-getairportnetwork", iface])
+            if result.succeeded {
+                setCachedInterface(iface, generation: generation)
+                return (HardwarePortsParser.ssid(fromGetAirportNetwork: result.stdout), iface, generation)
+            }
+            // Non-zero exit (e.g. stale/renamed interface): invalidate cache
+            // and re-discover once via `networksetup -listallhardwareports`.
+            invalidateCachedInterface(ifMatching: iface, generation: generation)
+            guard !discoveredFromNetworksetup, !Task.isCancelled else { return (nil, nil, generation) }
+            let rediscoveryGeneration = nextGeneration()
+            if let replacement = await discoverInterfaceViaNetworksetup(generation: rediscoveryGeneration), replacement != iface {
+                guard !Task.isCancelled else { return (nil, nil, rediscoveryGeneration) }
+                let retry = try await runNetworksetup(["-getairportnetwork", replacement])
+                if retry.succeeded {
+                    setCachedInterface(replacement, generation: rediscoveryGeneration)
+                    return (HardwarePortsParser.ssid(fromGetAirportNetwork: retry.stdout), replacement, rediscoveryGeneration)
+                }
+                invalidateCachedInterface(ifMatching: replacement, generation: rediscoveryGeneration)
+            }
+            return (nil, nil, rediscoveryGeneration)
+        } catch {
+            Log.error("getairportnetwork failed: \(error.localizedDescription)")
+            invalidateCachedInterface(ifMatching: iface, generation: generation)
+            return (nil, nil, generation)
+        }
+    }
+
+    // MARK: System implementations
+
+    static func systemDiscoverInterface() -> String? {
+        if let name = CWWiFiClient.shared().interface()?.interfaceName, !name.isEmpty {
+            return name
+        }
+        return systemIEEE80211Interface()
+    }
+
+    static func systemIEEE80211Interface() -> String? {
+        guard let interfaces = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] else {
+            return nil
+        }
+        for interface in interfaces {
+            guard let type = SCNetworkInterfaceGetInterfaceType(interface),
+                  (type as String) == (kSCNetworkInterfaceTypeIEEE80211 as String),
+                  let bsdName = SCNetworkInterfaceGetBSDName(interface) as String?,
+                  !bsdName.isEmpty else { continue }
+            return bsdName
+        }
+        return nil
+    }
+
+    static func systemReadNativeSSID(cachedInterface: String?) -> NativeSSIDResult {
+        if let cached = cachedInterface,
+           let cw = CWWiFiClient.shared().interface(withName: cached) {
+            if let ssid = cw.ssid(), !ssid.isEmpty {
+                return .ssid(ssid, interface: cached)
+            }
+            return .fallback(interface: cached)
+        }
+
+        if let cw = CWWiFiClient.shared().interface() {
+            let name = cw.interfaceName.flatMap { $0.isEmpty ? nil : $0 } ?? systemIEEE80211Interface()
+            if let ssid = cw.ssid(), !ssid.isEmpty {
+                return .ssid(ssid, interface: name)
+            }
+            if let name {
+                return .fallback(interface: name)
+            }
+        } else if let name = systemIEEE80211Interface() {
+            if let ssid = CWWiFiClient.shared().interface(withName: name)?.ssid(), !ssid.isEmpty {
+                return .ssid(ssid, interface: name)
+            }
+            return .fallback(interface: name)
+        }
+        return .noInterface
+    }
+
+    static func systemRunNetworksetup(_ arguments: [String]) async throws -> ShellResult {
+        try await Shell.run(NetworkFailover.networksetup, arguments, timeout: 5)
+    }
+
+    // MARK: Private
+
+    private func cachedInterfaceSnapshot() -> (interface: String, generation: UInt64)? {
+        lock.withLock {
+            guard let name = _cachedInterface else { return nil }
+            return (name, _cachedInterfaceGeneration)
+        }
+    }
+
+    private func nextGeneration() -> UInt64 {
+        lock.withLock {
+            _nextGeneration &+= 1
+            return _nextGeneration
+        }
+    }
+
+    private func setCachedInterface(_ interface: String, generation: UInt64) {
+        lock.withLock {
+            guard generation >= _cachedInterfaceGeneration else { return }
+            _cachedInterface = interface
+            _cachedInterfaceGeneration = generation
+        }
+    }
+
+    private func cacheInterfaceIfDifferent(_ interface: String, generation: UInt64) {
+        lock.withLock {
+            guard _cachedInterface != interface, generation >= _cachedInterfaceGeneration else { return }
+            _cachedInterface = interface
+            _cachedInterfaceGeneration = generation
+        }
+    }
+
+    private func invalidateCachedInterface(ifMatching expected: String?, generation: UInt64?) {
+        lock.withLock {
+            if let generation, generation < _cachedInterfaceGeneration { return }
+            if let expected {
+                guard _cachedInterface == expected else { return }
+            }
+            _cachedInterface = nil
+            if let generation { _cachedInterfaceGeneration = generation }
+        }
+    }
+
+    private func onQueue<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning: work()) }
+        }
+    }
+
+    private func discoverInterfaceViaNetworksetup(generation: UInt64) async -> String? {
+        do {
+            let r = try await runNetworksetup(["-listallhardwareports"])
+            let iface = HardwarePortsParser.wifiInterface(from: r.stdout)
+            if let iface {
+                setCachedInterface(iface, generation: generation)
+            } else {
+                Log.error("could not find a Wi-Fi port in networksetup -listallhardwareports")
+            }
+            return iface
+        } catch {
+            Log.error("listallhardwareports failed: \(error.localizedDescription)")
+            return nil
+        }
     }
 }
 
@@ -828,6 +1091,7 @@ final class NetworkFailover {
     private let keychainQueue: KeychainQueue
     private let nudge: TmuxNudge
     private let hotspotJoiner: any HotspotJoining
+    private let wifiReader: WiFiStatusReader
     private let notifier: any Notifying
     private let configProvider: @MainActor () -> Config
     private let clock: @Sendable () -> Date
@@ -847,6 +1111,9 @@ final class NetworkFailover {
     private var outage = 0
     /// Path/timer work spawned by the driver, cancelled by `stop()`.
     private var inflight: [UUID: Task<Void, Never>] = [:]
+    /// Reader generation of the last confirmed `wifiInterface`, so an older
+    /// lookup cannot overwrite a newer confirmation.
+    private var lastConfirmedInterfaceGeneration: UInt64?
 
     init(
         paths: Paths,
@@ -854,6 +1121,7 @@ final class NetworkFailover {
         keychainQueue: KeychainQueue = .shared,
         nudge: TmuxNudge = TmuxNudge(),
         hotspotJoiner: any HotspotJoining = CoreWLANHotspotJoiner(),
+        wifiReader: WiFiStatusReader? = nil,
         notifier: any Notifying,
         wifiInterface: String? = nil,
         clock: @escaping @Sendable () -> Date = { Date() },
@@ -864,6 +1132,7 @@ final class NetworkFailover {
         self.keychainQueue = keychainQueue
         self.nudge = nudge
         self.hotspotJoiner = hotspotJoiner
+        self.wifiReader = wifiReader ?? WiFiStatusReader(initialInterface: wifiInterface)
         self.notifier = notifier
         self.wifiInterface = wifiInterface
         self.clock = clock
@@ -916,33 +1185,34 @@ final class NetworkFailover {
         notifiedThisOutage = notifiedThisOutage.filter { $0 == passwordReport?.ssid }
     }
 
-    /// Current SSID via `networksetup -getairportnetwork`; nil when unknown.
+    /// Current SSID via native CoreWLAN (falling back to `networksetup` when
+    /// CoreWLAN returns nil); nil when unknown. Preserves the last known
+    /// `wifiInterface` across transient SSID lookup failures so hotspot
+    /// failover retries keep working, replacing it when a non-stale discovery
+    /// confirms an interface.
     func currentSSID() async -> String? {
-        if wifiInterface == nil { await resolveInterface() }
-        guard let iface = wifiInterface else { return nil }
-        do {
-            let r = try await Shell.run(Self.networksetup, ["-getairportnetwork", iface], timeout: 5)
-            return HardwarePortsParser.ssid(fromGetAirportNetwork: r.stdout)
-        } catch {
-            Log.error("getairportnetwork failed: \(error.localizedDescription)")
-            return nil
+        let reading = await wifiReader.readSSID(preferredInterface: wifiInterface)
+        if let iface = reading.interface {
+            applyConfirmedInterface(iface, generation: reading.generation)
         }
+        return reading.ssid
     }
 
     // MARK: Private
 
+    @discardableResult
+    private func applyConfirmedInterface(_ interface: String, generation: UInt64) -> Bool {
+        if let last = lastConfirmedInterfaceGeneration, generation < last { return false }
+        wifiInterface = interface
+        lastConfirmedInterfaceGeneration = generation
+        return true
+    }
+
     private func resolveInterface() async {
         guard wifiInterface == nil else { return }
-        do {
-            let r = try await Shell.run(Self.networksetup, ["-listallhardwareports"], timeout: 5)
-            wifiInterface = HardwarePortsParser.wifiInterface(from: r.stdout)
-            if wifiInterface == nil {
-                Log.error("could not find a Wi-Fi port in networksetup -listallhardwareports")
-            } else {
-                Log.info("wifi interface \(wifiInterface!)")
-            }
-        } catch {
-            Log.error("listallhardwareports failed: \(error.localizedDescription)")
+        guard let discovered = await wifiReader.resolveInterfaceWithGeneration() else { return }
+        if applyConfirmedInterface(discovered.interface, generation: discovered.generation) {
+            Log.info("wifi interface \(discovered.interface)")
         }
     }
 
