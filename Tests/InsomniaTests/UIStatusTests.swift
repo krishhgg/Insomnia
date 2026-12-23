@@ -1473,11 +1473,18 @@ final class UIStatusTests: XCTestCase {
         defer { lab.tearDown() }
         let controller = lab.controller
 
-        // Esc as soon as the first pill is up, well inside the stagger.
-        controller.expand(mode: .start)
-        let firstPillBy = Date().addingTimeInterval(1)
-        while controller.model.visiblePills == 0, Date() < firstPillBy {
-            try? await Task.sleep(for: .milliseconds(1))
+        // Esc as soon as the first pill is up, well inside the stagger. The
+        // last pill follows within 80 ms, so a runner that stalls that long
+        // can bring them all up between two polls. Fold and open again then.
+        for attempt in 1...5 {
+            controller.expand(mode: .start)
+            let firstPillBy = Date().addingTimeInterval(1)
+            while controller.model.visiblePills == 0, Date() < firstPillBy {
+                try? await Task.sleep(for: .milliseconds(1))
+            }
+            if controller.model.visiblePills < DurationInput.Field.allCases.count || attempt == 5 { break }
+            controller.collapse()
+            await lab.settleClose()
         }
         XCTAssertTrue(controller.model.slotsPresent)
         XCTAssertGreaterThan(controller.model.visiblePills, 0, "the stagger has begun")
