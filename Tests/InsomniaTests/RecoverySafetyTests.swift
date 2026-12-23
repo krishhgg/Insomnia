@@ -6,6 +6,7 @@ import XCTest
 @MainActor
 final class RecoverySafetyTests: XCTestCase {
     var h: Harness!
+    private let failedResumeBody = "Insomnia could not resume your saved session. Your Mac may go to sleep."
 
     override func setUp() async throws { h = Harness() }
     override func tearDown() async throws { h.home.destroy() }
@@ -247,13 +248,123 @@ final class RecoverySafetyTests: XCTestCase {
         let m = h.makeManager()
         await m.reconcile()
 
-        XCTAssertFalse(h.guardFake.calls.contains("disablesleep 1"), "sleep held with no agent to release it")
+        XCTAssertEqual(h.guardFake.calls, ["disablesleep 0"])
+        XCTAssertNil(m.foreignSleepWarning)
         XCTAssertNil(m.session)
         XCTAssertNil(try h.store.loadSession())
         XCTAssertFalse(h.guardFake.sleepDisabled)
         XCTAssertEqual(try h.store.loadState(), RuntimeState.clean)
         let err = try XCTUnwrap(m.lastError)
         XCTAssertTrue(err.contains("backstop") || err.contains("recovery agent"), err)
+        XCTAssertEqual(h.notifier.posts.map(\.body), [failedResumeBody])
+    }
+
+    func testFailedArmReportsUnclaimedSleepOnceAlongsideTheResumeFailure() async throws {
+        let now = h.clock.now
+        try h.store.saveSession(Session(startedAt: now, endsAt: now.addingTimeInterval(60)))
+        h.backstop.failArm = true
+        h.guardFake.sleepDisabled = true
+        let m = h.makeManager()
+
+        await m.reconcile()
+
+        XCTAssertEqual(h.guardFake.calls, ["pmset -g"])
+        XCTAssertTrue(h.guardFake.sleepDisabled)
+        XCTAssertNil(m.session)
+        XCTAssertNil(try h.store.loadSession())
+        XCTAssertNil(try h.store.loadState())
+        XCTAssertTrue(try XCTUnwrap(m.lastError).hasPrefix("could not arm recovery agent"))
+        XCTAssertEqual(m.foreignSleepWarning, SessionManager.foreignSleepLine)
+        XCTAssertEqual(h.notifier.posts.map(\.title), ["Session ended", SessionManager.foreignSleepTitle])
+        XCTAssertEqual(h.notifier.posts.first?.body, failedResumeBody)
+        XCTAssertTrue(try XCTUnwrap(h.notifier.posts.last).body.contains(SessionManager.foreignSleepCommand))
+
+        await m.reconcile()
+        XCTAssertEqual(m.foreignSleepWarning, SessionManager.foreignSleepLine)
+        XCTAssertEqual(h.notifier.posts.count, 2)
+    }
+
+    func testFailedArmNeedsAConfirmedDisableToWarnAboutAnotherTool() async throws {
+        for readFails in [false, true] {
+            let h = Harness()
+            defer { h.home.destroy() }
+            let now = h.clock.now
+            try h.store.saveSession(Session(startedAt: now, endsAt: now.addingTimeInterval(60)))
+            h.backstop.failArm = true
+            h.guardFake.sleepDisabled = readFails
+            h.guardFake.throwOnLockedRead = readFails
+            let m = h.makeManager()
+
+            await m.reconcile()
+
+            XCTAssertEqual(h.guardFake.calls, ["pmset -g"])
+            XCTAssertEqual(h.guardFake.sleepDisabled, readFails)
+            XCTAssertNil(m.foreignSleepWarning)
+            XCTAssertTrue(try XCTUnwrap(m.lastError).hasPrefix("could not arm recovery agent"))
+            XCTAssertEqual(h.notifier.posts.map(\.body), [failedResumeBody])
+        }
+    }
+
+    func testReconcileReportsFailedResumeWhenTheJournalRefusesTheSleepClaim() async throws {
+        let now = h.clock.now
+        try h.store.saveSession(Session(startedAt: now, endsAt: now.addingTimeInterval(60)))
+        try h.store.saveState(.clean)
+        let path = h.home.paths.stateFile.path
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: path)
+        defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: path) }
+        h.guardFake.sleepDisabled = true // No journal entry claims this setting.
+
+        let m = h.makeManager()
+        await m.reconcile()
+
+        XCTAssertEqual(h.backstop.arms, 1)
+        XCTAssertTrue(try XCTUnwrap(m.lastError).hasPrefix("could not journal sleep guard"))
+        XCTAssertEqual(h.guardFake.calls, ["pmset -g"])
+        XCTAssertTrue(h.guardFake.sleepDisabled)
+        XCTAssertNil(m.session)
+        XCTAssertNil(try h.store.loadSession())
+        XCTAssertEqual(try h.store.loadState(), .clean)
+        XCTAssertEqual(m.foreignSleepWarning, SessionManager.foreignSleepLine)
+        XCTAssertEqual(h.notifier.posts.map(\.title), ["Session ended", SessionManager.foreignSleepTitle])
+        XCTAssertEqual(h.notifier.posts.first?.body, failedResumeBody)
+    }
+
+    func testReconcileReportsFailedSleepReapplyAndNamesTheDisconnectedOutput() async throws {
+        let now = h.clock.now
+        try h.store.saveSession(Session(startedAt: now, endsAt: now.addingTimeInterval(60)))
+        var state = RuntimeState()
+        let headset = SavedAudioOutput(deviceUID: "usb", name: "USB Headset", volume: 0.3, muted: false, saveID: "headset")
+        state.savedAudioOutputs = [headset]
+        try h.store.saveState(state)
+        h.guardFake.throwAfterEffect = ["disablesleep 1"]
+
+        let m = h.makeManager()
+        await m.reconcile()
+
+        XCTAssertEqual(h.backstop.arms, 1)
+        XCTAssertTrue(try XCTUnwrap(m.lastError).hasPrefix("could not re-apply sleep guard"))
+        XCTAssertEqual(h.guardFake.calls, ["disablesleep 1", "disablesleep 0"])
+        XCTAssertFalse(h.guardFake.sleepDisabled)
+        XCTAssertNil(try h.store.loadSession())
+        XCTAssertEqual(try h.store.loadState(), state)
+        XCTAssertEqual(h.notifier.posts.map(\.body), ["\(failedResumeBody) \(SessionManager.stillMutedSentence([headset]))"])
+    }
+
+    func testReconcileReportsIncompleteRestoreWhenBothReapplyAndUndoFail() async throws {
+        let now = h.clock.now
+        try h.store.saveSession(Session(startedAt: now, endsAt: now.addingTimeInterval(60)))
+        h.guardFake.throwAfterEffect = ["disablesleep 1"]
+        h.guardFake.throwOn = ["disablesleep 0"]
+
+        let m = h.makeManager()
+        await m.reconcile()
+
+        XCTAssertTrue(h.guardFake.sleepDisabled)
+        XCTAssertEqual(try h.store.loadState()?.sleepDisabledByUs, true)
+        XCTAssertEqual(h.notifier.posts.map(\.title), [SessionManager.incompleteTitle])
+        let body = try XCTUnwrap(h.notifier.posts.first).body
+        XCTAssertTrue(body.contains("could not restore sleep"), body)
+        XCTAssertTrue(body.contains("The recovery agent retries every minute."), body)
     }
 
     /// When `disablesleep 0` fails at end, the user must be told recovery is

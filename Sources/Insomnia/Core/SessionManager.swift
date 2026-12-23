@@ -178,19 +178,21 @@ final class SessionManager {
 
     var isActive: Bool { session != nil }
 
+    var endIsRunning: Bool { endsRunning > 0 }
+
     /// An end runs now or is owed (`pendingEnd`), whoever asked for it: the
     /// user, the timer, a floor, `--session end`, a reconcile or a failed
     /// start. True from the request until the end restores sleep or leaves
     /// what is left to the recovery agent, through every retry. The Compact
     /// panel and the popover show Ending… while it lasts.
-    var isEnding: Bool { endsRunning > 0 || pendingEnd != nil }
+    var isEnding: Bool { endIsRunning || pendingEnd != nil }
 
     /// The end owed changed nothing and nothing runs it now: the session is
     /// still active, after a busy lock (retried in `recoveryRetryDelay`),
     /// an unreadable state.json (waits for a person) or a command holding
     /// the lock (retried when it exits). Asking for the end again tries it
     /// at once.
-    var endIsWaiting: Bool { endsRunning == 0 && pendingEnd != nil && session != nil }
+    var endIsWaiting: Bool { !endIsRunning && pendingEnd != nil && session != nil }
 
     /// Journal edits owed by a freeze that `LidActions` undid because the
     /// write confirming it failed (`clearUndoneFreeze`).
@@ -524,7 +526,7 @@ final class SessionManager {
 
     @ObservationIgnored private var deadlineTimer: Timer?
     @ObservationIgnored private var countdownTimer: Timer?
-    @ObservationIgnored private var retryTimer: Timer?
+    @ObservationIgnored private(set) var retryTimer: Timer?
     /// True from the moment every display sleeps until one wakes. Kept
     /// across sessions: it is the displays' state, not the session's. The
     /// status item watches it to stop its own tick for a pending start.
@@ -628,6 +630,9 @@ final class SessionManager {
     /// cleared by a reconcile that leaves no session, and by an end, which
     /// restores the mode from the journal.
     @ObservationIgnored private var earlierCommandCheckOwed = false
+    /// A failed resume returns before reconcile's step 3. If a restore
+    /// leaves a command running, its retry must still make this check.
+    @ObservationIgnored private var failedResumeSleepCheckOwed = false
     /// Whether this launch has posted the notification for a SleepDisabled
     /// bit Insomnia did not set (reconcile step 3), so a bit that stays set
     /// is announced once, not on every reconcile.
@@ -1622,7 +1627,9 @@ final class SessionManager {
             )
             scheduleEndRetry(reason)
         case .incomplete(agentArmed: false), .sessionRetained:
-            scheduleEndRetry(reason)
+            // The restore scheduled the retry when it notified the user.
+            // Restarting that timer after a slow sleep check delays it.
+            break
         case .journalUnreadable:
             // No timer: a broken file does not heal by itself. The end stays
             // pending, so new starts are refused and quit is deferred, until
@@ -1816,6 +1823,21 @@ final class SessionManager {
     private func performEnd(reason: EndReason) async -> EndOutcome {
         endsRunning += 1
         defer { endsRunning -= 1 }
+        // Only the first attempt has the session. Check ownership before
+        // the restore can clear our claim, then report the failure first.
+        if reason == .recoveryUnavailable, session != nil {
+            failedResumeSleepCheckOwed = !state.sleepDisabledByUs
+        }
+        let outcome = await restoreAndReportEnd(reason: reason)
+        if case .privilegedCommandRunning = outcome { return outcome }
+        if failedResumeSleepCheckOwed {
+            failedResumeSleepCheckOwed = false
+            await checkForForeignSleep()
+        }
+        return outcome
+    }
+
+    private func restoreAndReportEnd(reason: EndReason) async -> EndOutcome {
         let had = session != nil
         if had { lastEndReason = reason }
         Log.info("session end (\(reason.rawValue))")
@@ -1948,9 +1970,7 @@ final class SessionManager {
                 retry = "Insomnia retries in \(Int(recoveryRetryDelay)) s; do not quit until it is restored."
             }
             notifier.post(title: Self.incompleteTitle, body: "\(detail). \(retry)")
-            // Reconcile and a failed start reach here without `end()`; the
-            // retry is scheduled here so they are covered too (rescheduling
-            // from `end()` is harmless).
+            // Reconcile and a failed start reach here without `end()`.
             if !agentCanFinish { scheduleEndRetry(reason) }
             return .incomplete(agentArmed: agentCanFinish)
         }
@@ -3222,6 +3242,10 @@ final class SessionManager {
             }
         }
 
+        await checkForForeignSleep()
+    }
+
+    private func checkForForeignSleep() async {
         // Step 3: SleepDisabled set with no session. A disable Insomnia
         // journaled was undone in step 1, so a bit still set here was set by
         // something else (a hand-run pmset, another tool), or is still
@@ -3846,6 +3870,7 @@ final class SessionManager {
     private static func endTitle(_ reason: EndReason, had: Bool) -> String {
         switch reason {
         case .backstop: "Sleep restored"
+        case .recoveryUnavailable: "Session ended"
         case .startFailed: "Session not started"
         default: had ? "Session ended" : "Session restored"
         }
@@ -3893,7 +3918,7 @@ final class SessionManager {
         case .backstop: outputsWaiting
             ? "A previous session left changes behind. Sleep is back to normal."
             : "A previous session left changes behind; everything has been undone."
-        case .recoveryUnavailable: "Insomnia could not arm its recovery agent for the session found on disk, so it ended the session. Sleep is back to normal."
+        case .recoveryUnavailable: "Insomnia could not resume your saved session. Your Mac may go to sleep."
         case .startFailed: "Insomnia could not disable sleep, so no session was started. Sleep is back to normal."
         }
     }
