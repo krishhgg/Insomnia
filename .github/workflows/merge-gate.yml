@@ -15,7 +15,7 @@ on:
   pull_request_target: # zizmor: ignore[dangerous-triggers] runs main's script only; reads the pull request through the API
     types: [opened, reopened, synchronize, edited, labeled, unlabeled, ready_for_review]
   # The Codex bot posts its review summary as a comment and edits that
-  # comment for each later review. The list job skips every other comment.
+  # comment for each later review. The evaluate-pr job skips every other comment.
   issue_comment:
     types: [created, edited]
   # A safety net for an event that ran before GitHub's data caught up, such
@@ -32,21 +32,33 @@ on:
 permissions: {}
 
 jobs:
-  list:
-    name: List pull requests
-    # Who wrote a comment only decides whether a run is worth it: evaluate
-    # reads everything it checks from the API, so a run from any comment
-    # posts what an hourly run would.
+  evaluate-pr:
+    name: Post merge-gate statuses
+    # Single-PR events run directly without booting a list job first.
+    # Who wrote a comment, which label changed or whether the base branch
+    # changed only decides whether a run is worth it: evaluate reads
+    # everything it checks from the API, so any run posts what an hourly
+    # run would.
     if: >-
-      github.event_name != 'issue_comment' ||
-      (github.event.issue.pull_request && github.event.comment.user.login == 'chatgpt-codex-connector[bot]')
+      (github.event_name == 'pull_request_target' &&
+        (github.event.action != 'edited' || github.event.changes.base != null) &&
+        ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'accepted')) ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+        github.event.comment.user.login == 'chatgpt-codex-connector[bot]') ||
+      (github.event_name == 'workflow_dispatch' && inputs.pr != 'all')
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
+      issues: read
       pull-requests: read
-    outputs:
-      prs: ${{ steps.list.outputs.prs }}
+      statuses: write
+    # Shares the concurrency group with the matrix evaluate job below, so
+    # an event, a dispatch and an hourly run for one pull request never
+    # interleave their reads and posts.
+    concurrency:
+      group: merge-gate-pr-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
+      cancel-in-progress: false
     steps:
       - name: Check out main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -55,22 +67,44 @@ jobs:
           # pull_request_target already checks out main; naming it keeps a
           # later edit from pointing this at the pull request's branch.
           ref: main
+          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: false
 
+      - name: Post statuses
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
+        run: .github/scripts/merge-gate.sh evaluate "$PR"
+
+  list:
+    name: List pull requests
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.pr == 'all')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      prs: ${{ steps.list.outputs.prs }}
+    steps:
       - name: List
         id: list
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr || 'all' }}
         run: |
-          prs=$(.github/scripts/merge-gate.sh list "$PR")
+          set -euo pipefail
+          nums=$(gh api --paginate "repos/$GH_REPO/pulls?state=open&base=main&per_page=100" --jq '.[].number')
+          prs="[$(printf '%s\n' "$nums" | paste -sd , -)]"
           echo "$prs"
           echo "prs=$prs" >> "$GITHUB_OUTPUT"
 
   evaluate:
     name: Post merge-gate statuses
     needs: list
-    if: needs.list.outputs.prs != '[]'
+    if: needs.list.outputs.prs != '' && needs.list.outputs.prs != '[]'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -97,6 +131,8 @@ jobs:
         with:
           persist-credentials: false
           ref: main
+          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: false
 
       - name: Post statuses
         env:

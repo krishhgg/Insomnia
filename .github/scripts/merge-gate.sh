@@ -77,6 +77,14 @@ die() {
   exit 2
 }
 
+CLEANUP_DIRS=()
+cleanup_dirs() {
+  if [ ${#CLEANUP_DIRS[@]} -gt 0 ]; then
+    rm -rf "${CLEANUP_DIRS[@]}"
+  fi
+}
+trap cleanup_dirs EXIT
+
 REPO=${GH_REPO:-krishhgg/Insomnia}
 OWNER=${REPO%%/*}
 case $OWNER in
@@ -146,11 +154,11 @@ is_exempt() {
 # (scripts/ spelled with U+017F, a long s, lands on scripts/), so any name
 # with a byte outside printable ASCII counts too.
 is_config() {
-  local path name
-  if LC_ALL=C grep -q '[^ -~]' <<<"$1"; then
-    return 0
-  fi
-  path=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  local path name LC_ALL=C
+  case $1 in
+    *[!\ -~]*) return 0 ;;
+  esac
+  path=${2:-$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')}
   name=${path##*/}
   case $path in
     */.* | scripts/*/* | scripts/check-lid-simulation-gate.sh) return 0 ;;
@@ -200,19 +208,27 @@ gate_statuses() {
     .[] | select(.context | ascii_downcase | startswith("merge-gate/"))
     | [.id, (.context | ascii_downcase), .state, (.creator.login | f), (.description | f), (.target_url | f)]
     | map(tostring | gsub("[\t\r\n]"; " ")) | join("\t")') || return 1
-  printf '%s\n' "$rows" | sort -n | awk -v owner="$OWNER" '
+  [ -n "$rows" ] || return 0
+  awk -v owner="$OWNER" '
     BEGIN { FS = OFS = "\t" }
     $2 != "" {
-      if (!($2 in newest)) order[++n] = $2
-      newest[$2] = $3 OFS $4 OFS $5 OFS $6
-      if ($4 == owner) own[$2] = $3 OFS $5 OFS $6
+      id = $1 + 0
+      if (!($2 in newest_id)) order[++n] = $2
+      if (!($2 in newest_id) || id >= newest_id[$2]) {
+        newest_id[$2] = id
+        newest[$2] = $3 OFS $4 OFS $5 OFS $6
+      }
+      if ($4 == owner && (!($2 in own_id) || id >= own_id[$2])) {
+        own_id[$2] = id
+        own[$2] = $3 OFS $5 OFS $6
+      }
     }
     END {
       for (i = 1; i <= n; i++) {
         c = order[i]
         print c, newest[c], ((c in own) ? own[c] : "none" OFS "-" OFS "-")
       }
-    }'
+    }' <<<"$rows"
 }
 
 # How many lines a string holds; an empty one holds none.
@@ -243,7 +259,7 @@ count_lines() {
 # summary would bring back an older one; that takes write access, which only
 # the owner has, and the bot keeps one summary per pull request.
 codex_bot_review() {
-  local rows edited summaries newest results
+  local rows
   # shellcheck disable=SC2016 # GraphQL and jq variables
   rows=$(gh api graphql --paginate -F owner="$OWNER" -F name="${REPO#*/}" -F number="$1" -f query='
     query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
@@ -272,23 +288,29 @@ codex_bot_review() {
     echo none
     return 0
   fi
-  edited=$(printf '%s\n' "$rows" | awk -F '\t' -v bot="$CODEX_BOT" '$2 != "-" && $2 != bot { print $2; exit }')
-  if [ -n "$edited" ]; then
-    echo "edited $edited"
-    return 0
-  fi
-  summaries=$(printf '%s\n' "$rows" | awk -F '\t' '$3 == "summary"')
-  if [ -z "$summaries" ]; then
-    echo none
-    return 0
-  fi
-  newest=$(printf '%s\n' "$summaries" | cut -f 1 | sort | tail -n 1)
-  results=$(printf '%s\n' "$summaries" | awk -F '\t' -v t="$newest" '$1 == t' | cut -f 4- | sort -u)
-  if [ "$(count_lines "$results")" -gt 1 ]; then
-    echo tie
-    return 0
-  fi
-  printf '%s\n' "$results" | tr '\t' ' '
+  LC_ALL=C awk -F '\t' -v bot="$CODEX_BOT" '
+    $2 != "-" && $2 != bot {
+      print "edited " $2
+      done = 1
+      exit
+    }
+    $3 == "summary" {
+      val = $4 " " $5 " " $6 " " $7 " " $8 " " $9
+      if (!has || $1 > newest) {
+        has = 1
+        newest = $1
+        best = val
+        tie = 0
+      } else if ($1 == newest && val != best) {
+        tie = 1
+      }
+    }
+    END {
+      if (done) exit
+      if (!has) print "none"
+      else if (tie) print "tie"
+      else print best
+    }' <<<"$rows"
 }
 
 # "labeled <login>", "unlabeled <login>" or "none": the newest time the
@@ -302,7 +324,13 @@ accepted_event() {
     echo none
     return 0
   fi
-  printf '%s\n' "$events" | sort -n | tail -n 1 | cut -f 2,3 | tr '\t' ' '
+  awk -F '\t' '
+    !has || ($1 + 0) >= max {
+      has = 1
+      max = $1 + 0
+      res = $2 " " $3
+    }
+    END { print has ? res : "none" }' <<<"$events"
 }
 
 # What decide_gates works out: the pull request (read_pr), the merge-gate
@@ -310,12 +338,60 @@ accepted_event() {
 # GATES, the state, description and url it should have now.
 PR_STATE='' PR_BASE='' PR_HEAD='' PR_AUTHOR='' PR_LABELED='' PR_DRAFT='' PR_MERGEABLE='' EXISTING=''
 D_STATE=() D_DESC=() D_URL=()
+EX_FOUND=no EX_STATE='' EX_CREATOR='' EX_DESC='' EX_URL='' EX_OWN_STATE='' EX_OWN_DESC='' EX_OWN_URL=''
+CACHED_FILES_HEAD='' CACHED_FILES_MAIN='' CACHED_NEEDS_EVIDENCE='' CACHED_TOUCHES_CONFIG=''
+
+fetch_pr() { # <pr>
+  gh api "repos/$REPO/pulls/$1" --jq '[.state, .base.ref, .head.sha, (.user.login // "ghost"),
+    ([.labels[].name] | index("accepted") != null), .draft, (.mergeable | tostring)] | @tsv'
+}
+
+parse_pr() { # <tsv>
+  IFS=$'\t' read -r PR_STATE PR_BASE PR_HEAD PR_AUTHOR PR_LABELED PR_DRAFT PR_MERGEABLE <<<"$1"
+}
 
 read_pr() { # <pr>
   local info
-  info=$(gh api "repos/$REPO/pulls/$1" --jq '[.state, .base.ref, .head.sha, (.user.login // "ghost"),
-    ([.labels[].name] | index("accepted") != null), .draft, (.mergeable | tostring)] | @tsv') || return 1
-  IFS=$'\t' read -r PR_STATE PR_BASE PR_HEAD PR_AUTHOR PR_LABELED PR_DRAFT PR_MERGEABLE <<<"$info"
+  info=$(fetch_pr "$1") || return 1
+  parse_pr "$info"
+}
+
+find_existing() { # <gate>
+  local target="merge-gate/$1" ctx state creator desc url own_state own_desc own_url
+  EX_FOUND=no
+  EX_STATE='' EX_CREATOR='' EX_DESC='' EX_URL='' EX_OWN_STATE='' EX_OWN_DESC='' EX_OWN_URL=''
+  [ -n "$EXISTING" ] || return 0
+  while IFS=$'\t' read -r ctx state creator desc url own_state own_desc own_url; do
+    if [ "$ctx" = "$target" ]; then
+      EX_FOUND=yes
+      EX_STATE=$state
+      EX_CREATOR=$creator
+      EX_DESC=$desc
+      EX_URL=$url
+      EX_OWN_STATE=$own_state
+      EX_OWN_DESC=$own_desc
+      EX_OWN_URL=$own_url
+      return 0
+    fi
+  done <<<"$EXISTING"
+}
+
+fetch_compare() { # <head>
+  gh api "repos/$REPO/compare/$BASE...$1" --jq '
+    def clean: gsub("[[:cntrl:]]"; "\u00ff");
+    def sets: .status != "removed" and
+      (.patch == null or
+       (.patch | test("(^|\n)\\+[^\n]*(#[ \t]*shellcheck[ \t]|@[ \t]*\\x60?(warn|diagnose)\\x60?([^A-Za-z0-9_]|$))")));
+    (.base_commit.sha // ""),
+    (.files // [] | length),
+    (.files // [] | .[] | (.filename, (.previous_filename // empty)) | clean | "path\t" + . + "\t" + ascii_downcase),
+    (.files // [] | .[] | select(sets) | "sets\t" + (.filename | clean))'
+}
+
+fetch_tree() { # <head>
+  gh api "repos/$REPO/git/trees/$1?recursive=1" --jq '
+    (.truncated | tostring),
+    (.tree // [] | .[] | select(.mode == "120000" or .mode == "160000") | .path | gsub("[[:cntrl:]]"; "\u00ff"))'
 }
 
 # decide <gate> <state> <description>
@@ -323,17 +399,16 @@ read_pr() { # <pr>
 # owner's newest success or failure on the head replaces what the caller
 # worked out. Reads $EXISTING.
 decide() {
-  local gate=$1 state=$2 description=$3 url='' i=0 g line own_state own_description own_url
+  local gate=$1 state=$2 description=$3 url='' i=0 g
   case $gate in
     evidence | config | codex)
-      line=$(printf '%s\n' "$EXISTING" | awk -F '\t' -v c="merge-gate/$gate" '$1 == c')
-      if [ -n "$line" ]; then
-        IFS=$'\t' read -r _ _ _ _ _ own_state own_description own_url <<<"$line"
-        case $own_state in
+      find_existing "$gate"
+      if [ "$EX_FOUND" = yes ]; then
+        case $EX_OWN_STATE in
           success | failure)
-            state=$own_state
-            description=$own_description
-            url=$own_url
+            state=$EX_OWN_STATE
+            description=$EX_OWN_DESC
+            url=$EX_OWN_URL
             if [ "$url" = - ]; then
               url=''
             fi
@@ -353,21 +428,61 @@ decide() {
   D_URL[i]=$url
 }
 
-# decide_gates <pr>: works out every gate for PR_HEAD, which read_pr set,
-# from what GitHub says now. Reads everything before evaluate posts
-# anything. Returns 1 if a read fails.
+# decide_gates <pr> [full|prefetched|prefetched_reuse] [dir]: works out every
+# gate for PR_HEAD, which read_pr set, from what GitHub says now. Reads
+# everything before evaluate posts anything. Returns 1 if a read fails.
 decide_gates() {
-  local pr=$1 head=$PR_HEAD short=${PR_HEAD:0:7} review states editor reviewed status found security_reviewed security_open
-  local event compare count files f tree links
+  local pr=$1 mode=${2:-full} src=${3:-} head=$PR_HEAD short=${PR_HEAD:0:7}
+  local review states editor reviewed status found security_reviewed security_open
+  local event compare compare_base_sha rest count files kind f lower tree tree_truncated links nl=$'\n'
   local needs_evidence=no touches_config=no
-  EXISTING=$(gate_statuses "$head") || return 1
+  local work='' p_existing='' p_review='' p_event='' p_compare='' p_tree=''
+  local rc_existing=0 rc_review=0 rc_event=0 rc_compare=0 rc_tree=0
+
+  if [ "$mode" = prefetched ] || [ "$mode" = prefetched_reuse ]; then
+    EXISTING=$(<"$src/existing")
+    review=$(<"$src/review")
+    event=$(<"$src/event")
+    if [ "$mode" = prefetched ]; then
+      compare=$(<"$src/compare")
+      tree=$(<"$src/tree")
+    fi
+  else
+    work=$(mktemp -d "${TMPDIR:-/tmp}/merge-gate.XXXXXX") || return 1
+    CLEANUP_DIRS+=("$work")
+    gate_statuses "$head" >"$work/existing" &
+    p_existing=$!
+    codex_bot_review "$pr" >"$work/review" &
+    p_review=$!
+    accepted_event "$pr" >"$work/event" &
+    p_event=$!
+    fetch_compare "$head" >"$work/compare" &
+    p_compare=$!
+    fetch_tree "$head" >"$work/tree" &
+    p_tree=$!
+    wait "$p_existing" || rc_existing=$?
+    wait "$p_review" || rc_review=$?
+    wait "$p_event" || rc_event=$?
+    wait "$p_compare" || rc_compare=$?
+    wait "$p_tree" || rc_tree=$?
+    if [ "$rc_existing" -ne 0 ] || [ "$rc_review" -ne 0 ] || [ "$rc_event" -ne 0 ] ||
+      [ "$rc_compare" -ne 0 ] || [ "$rc_tree" -ne 0 ]; then
+      rm -rf "$work"
+      return 1
+    fi
+    EXISTING=$(<"$work/existing")
+    review=$(<"$work/review")
+    event=$(<"$work/event")
+    compare=$(<"$work/compare")
+    tree=$(<"$work/tree")
+    rm -rf "$work"
+  fi
 
   # The bot reviews when a pull request opens or is marked ready, and when
   # someone comments "@codex review"; a push alone starts none. A review
   # of an older commit does not count, so that waits. Its state keeps
   # has_any_findings true after a finding's conversation is resolved, so
   # a finding counts until a later review of the head finds nothing.
-  review=$(codex_bot_review "$pr") || return 1
   read -r states reviewed status found security_reviewed security_open <<<"$review"
   if [ "$states" = edited ]; then
     editor=$reviewed
@@ -399,7 +514,6 @@ decide_gates() {
     decide codex-bot pending "the Codex bot's summary of $short does not say whether it found anything"
   fi
 
-  event=$(accepted_event "$pr") || return 1
   if [ "$PR_LABELED" = true ] && [ "$event" = "labeled $OWNER" ]; then
     decide accepted success "the owner accepted this change"
   elif [ "$PR_LABELED" = true ]; then
@@ -408,63 +522,77 @@ decide_gates() {
     decide accepted pending "waiting for the owner's accepted label"
   fi
 
-  # The files of this head, not of the pull request, which a push can move
-  # while this runs. The comparison lists at most 300 files; at 300, assume
-  # the worst. A file also counts as config if its diff adds a setting a
-  # check reads from inside the file: a ShellCheck directive (a
-  # "# shellcheck disable=all" line silences every warning in its script,
-  # and CI's .github/shellcheck-hidden.txt check catches a change that
-  # widens an existing directive without touching it),
-  # or a Swift @diagnose attribute (SE-0522, in the Swift 6.4 that CI's
-  # macOS 27 job runs) or @warn, in any spelling Swift accepts, such as
-  # @`diagnose`, since the release build treats warnings as errors. GitHub
-  # sends no diff for a file too big to show or for a binary file, such as
-  # an image, and one NUL byte makes a script binary. No reviewer can read
-  # such a file, and a script could source it, so any file without a diff
-  # counts too, unless it was removed. A control character in a name
-  # becomes U+00FF, which is_config counts, so a line break cannot split one
-  # name into two that each look safe.
-  compare=$(gh api "repos/$REPO/compare/$BASE...$head" --jq '
-    def clean: gsub("[[:cntrl:]]"; "\u00ff");
-    def sets: .status != "removed" and
-      (.patch == null or
-       (.patch | test("(^|\n)\\+[^\n]*(#[ \t]*shellcheck[ \t]|@[ \t]*\\x60?(warn|diagnose)\\x60?([^A-Za-z0-9_]|$))")));
-    (.files // [] | length),
-    (.files // [] | .[] | (.filename, (.previous_filename // empty)) | "path\t" + clean),
-    (.files // [] | .[] | select(sets) | "sets\t" + (.filename | clean))') || return 1
-  count=$(printf '%s\n' "$compare" | sed -n 1p)
-  files=$(printf '%s\n' "$compare" | sed 1d)
-  # A changed symlink or submodule counts too. CI follows a symlink, so
-  # scripts/x.sh pointing at a binary docs/x.png would be linted with
-  # whatever directives the image holds, and git keeps no content for a
-  # submodule. The head's tree gives each file's mode (120000 for a
-  # symlink, 160000 for a submodule). If GitHub cuts the tree short,
-  # assume the worst.
-  tree=$(gh api "repos/$REPO/git/trees/$head?recursive=1" --jq '
-    (.truncated | tostring),
-    (.tree // [] | .[] | select(.mode == "120000" or .mode == "160000") | .path | gsub("[[:cntrl:]]"; "\u00ff"))') ||
-    return 1
-  links=$(printf '%s\n' "$tree" | sed 1d)
-  if [ "$(printf '%s\n' "$tree" | sed -n 1p)" != false ]; then
-    touches_config=yes
-  fi
-  if [ "$count" -ge 300 ]; then
-    needs_evidence=yes
-    touches_config=yes
+  if [ "$mode" = prefetched_reuse ]; then
+    needs_evidence=$CACHED_NEEDS_EVIDENCE
+    touches_config=$CACHED_TOUCHES_CONFIG
   else
-    while IFS=$'\t' read -r kind f; do
-      [ -n "$f" ] || continue
-      if [ "$kind" = sets ]; then
-        touches_config=yes
-        continue
-      fi
-      if ! is_exempt "$f"; then
-        needs_evidence=yes
-      fi
-      if is_config "$f" || { [ -n "$links" ] && grep -Fxq -- "$f" <<<"$links"; }; then
-        touches_config=yes
-      fi
-    done <<<"$files"
+    # The files of this head, not of the pull request, which a push can move
+    # while this runs. The comparison lists at most 300 files; at 300, assume
+    # the worst. A file also counts as config if its diff adds a setting a
+    # check reads from inside the file: a ShellCheck directive (a
+    # "# shellcheck disable=all" line silences every warning in its script,
+    # and CI's .github/shellcheck-hidden.txt check catches a change that
+    # widens an existing directive without touching it),
+    # or a Swift @diagnose attribute (SE-0522, in the Swift 6.4 that CI's
+    # macOS 27 job runs) or @warn, in any spelling Swift accepts, such as
+    # @`diagnose`, since the release build treats warnings as errors. GitHub
+    # sends no diff for a file too big to show or for a binary file, such as
+    # an image, and one NUL byte makes a script binary. No reviewer can read
+    # such a file, and a script could source it, so any file without a diff
+    # counts too, unless it was removed. A control character in a name
+    # becomes U+00FF, which is_config counts, so a line break cannot split one
+    # name into two that each look safe.
+    compare_base_sha=${compare%%"$nl"*}
+    rest=${compare#*"$nl"}
+    count=${rest%%"$nl"*}
+    if [ "$count" != "$rest" ]; then
+      files=${rest#*"$nl"}
+    else
+      files=''
+    fi
+    # A changed symlink or submodule counts too. CI follows a symlink, so
+    # scripts/x.sh pointing at a binary docs/x.png would be linted with
+    # whatever directives the image holds, and git keeps no content for a
+    # submodule. The head's tree gives each file's mode (120000 for a
+    # symlink, 160000 for a submodule). If GitHub cuts the tree short,
+    # assume the worst.
+    tree_truncated=${tree%%"$nl"*}
+    if [ "$tree_truncated" != "$tree" ]; then
+      links=${tree#*"$nl"}
+    else
+      links=''
+    fi
+    if [ "$tree_truncated" != false ]; then
+      touches_config=yes
+    fi
+    if [ "$count" -ge 300 ]; then
+      needs_evidence=yes
+      touches_config=yes
+    else
+      while IFS=$'\t' read -r kind f lower; do
+        [ -n "$f" ] || continue
+        if [ "$kind" = sets ]; then
+          touches_config=yes
+          continue
+        fi
+        if [ "$needs_evidence" = no ] && ! is_exempt "$f"; then
+          needs_evidence=yes
+        fi
+        if [ "$touches_config" = no ]; then
+          if is_config "$f" "$lower"; then
+            touches_config=yes
+          elif [ -n "$links" ]; then
+            case $nl"$links"$nl in
+              *"$nl""$f""$nl"*) touches_config=yes ;;
+            esac
+          fi
+        fi
+      done <<<"$files"
+    fi
+    CACHED_FILES_HEAD=$head
+    CACHED_FILES_MAIN=$compare_base_sha
+    CACHED_NEEDS_EVIDENCE=$needs_evidence
+    CACHED_TOUCHES_CONFIG=$touches_config
   fi
 
   if [ "$needs_evidence" = no ]; then
@@ -487,13 +615,12 @@ decide_gates() {
 # set_gate <sha> <gate index>: posts what decide recorded for the gate,
 # unless the newest status already says it. Reads $EXISTING.
 set_gate() {
-  local sha=$1 i=$2 gate=${GATES[$2]} line cur_state cur_creator cur_description cur_url
-  line=$(printf '%s\n' "$EXISTING" | awk -F '\t' -v c="merge-gate/$gate" '$1 == c')
-  if [ -n "$line" ]; then
-    IFS=$'\t' read -r _ cur_state cur_creator cur_description cur_url _ <<<"$line"
-    if [ "$cur_state" = "${D_STATE[i]}" ] && [ "$cur_description" = "${D_DESC[i]}" ] &&
-      [ "$cur_url" = "${D_URL[i]:--}" ]; then
-      printf '  %s: still %s (%s)\n' "$gate" "$cur_state" "$cur_creator"
+  local sha=$1 i=$2 gate=${GATES[$2]}
+  find_existing "$gate"
+  if [ "$EX_FOUND" = yes ]; then
+    if [ "$EX_STATE" = "${D_STATE[i]}" ] && [ "$EX_DESC" = "${D_DESC[i]}" ] &&
+      [ "$EX_URL" = "${D_URL[i]:--}" ]; then
+      printf '  %s: still %s (%s)\n' "$gate" "$EX_STATE" "$EX_CREATOR"
       return 0
     fi
   fi
@@ -670,8 +797,10 @@ CHECKED_HEAD='' CHECKED_MAIN=''
 # out to now is no longer a success from the workflow or the owner.
 # Returns 1 if a read fails.
 still_ready() {
-  local i gate line gstate creator now problems=''
-  read_pr "$1" || return 1
+  local pr=$1 head i gate gstate creator now problems='' work can_reuse=no
+  local p_existing p_review p_event p_compare='' p_tree=''
+  local rc_existing=0 rc_review=0 rc_event=0 rc_compare=0 rc_tree=0
+  read_pr "$pr" || return 1
   if [ "$PR_HEAD" != "$CHECKED_HEAD" ]; then
     echo "the head moved to ${PR_HEAD:0:7}"
     return 0
@@ -685,13 +814,78 @@ still_ready() {
   if [ "$PR_MERGEABLE" != true ]; then
     problems="$problems${problems:+; }GitHub now gives mergeable as $PR_MERGEABLE"
   fi
-  decide_gates "$1" || return 1
+
+  if [ "$CACHED_FILES_HEAD" = "$PR_HEAD" ] && [ -n "$CACHED_FILES_MAIN" ] &&
+    [ "$CACHED_FILES_MAIN" = "$CHECKED_MAIN" ]; then
+    can_reuse=yes
+  fi
+
+  head=$PR_HEAD
+  work=$(mktemp -d "${TMPDIR:-/tmp}/merge-gate.XXXXXX") || return 1
+  CLEANUP_DIRS+=("$work")
+  gate_statuses "$head" >"$work/existing" &
+  p_existing=$!
+  codex_bot_review "$pr" >"$work/review" &
+  p_review=$!
+  accepted_event "$pr" >"$work/event" &
+  p_event=$!
+  if [ "$can_reuse" = no ]; then
+    fetch_compare "$head" >"$work/compare" &
+    p_compare=$!
+    fetch_tree "$head" >"$work/tree" &
+    p_tree=$!
+  fi
+  wait "$p_existing" || rc_existing=$?
+  wait "$p_review" || rc_review=$?
+  wait "$p_event" || rc_event=$?
+  if [ "$can_reuse" = no ]; then
+    wait "$p_compare" || rc_compare=$?
+    wait "$p_tree" || rc_tree=$?
+  fi
+  if [ "$rc_existing" -ne 0 ] || [ "$rc_review" -ne 0 ] || [ "$rc_event" -ne 0 ] ||
+    [ "$rc_compare" -ne 0 ] || [ "$rc_tree" -ne 0 ]; then
+    rm -rf "$work"
+    return 1
+  fi
+
+  # Read main after the gate reads (and after compare/tree when the cache is
+  # ineligible) so any base advance during those reads is caught. Reuse cached
+  # compare/tree only when head and main still match.
+  now=$(gh api "repos/$REPO/commits/$BASE" --jq .sha) || {
+    rm -rf "$work"
+    return 1
+  }
+  if [ "$can_reuse" = yes ] && [ "$now" = "$CHECKED_MAIN" ]; then
+    decide_gates "$pr" prefetched_reuse "$work" || {
+      rm -rf "$work"
+      return 1
+    }
+  else
+    if [ "$can_reuse" = yes ]; then
+      fetch_compare "$head" >"$work/compare" &
+      p_compare=$!
+      fetch_tree "$head" >"$work/tree" &
+      p_tree=$!
+      wait "$p_compare" || rc_compare=$?
+      wait "$p_tree" || rc_tree=$?
+      if [ "$rc_compare" -ne 0 ] || [ "$rc_tree" -ne 0 ]; then
+        rm -rf "$work"
+        return 1
+      fi
+    fi
+    decide_gates "$pr" prefetched "$work" || {
+      rm -rf "$work"
+      return 1
+    }
+  fi
+  rm -rf "$work"
+
   for i in "${!GATES[@]}"; do
     gate=${GATES[i]}
-    line=$(printf '%s\n' "$EXISTING" | awk -F '\t' -v c="merge-gate/$gate" '$1 == c')
+    find_existing "$gate"
     gstate=missing creator=-
-    if [ -n "$line" ]; then
-      IFS=$'\t' read -r _ gstate creator _ <<<"$line"
+    if [ "$EX_FOUND" = yes ]; then
+      gstate=$EX_STATE creator=$EX_CREATOR
     fi
     if [ "$gstate" != success ]; then
       problems="$problems${problems:+; }merge-gate/$gate is now $gstate"
@@ -701,7 +895,6 @@ still_ready() {
       problems="$problems${problems:+; }merge-gate/$gate now works out to ${D_STATE[i]}: ${D_DESC[i]}"
     fi
   done
-  now=$(gh api "repos/$REPO/commits/$BASE" --jq .sha) || return 1
   if [ "$now" != "$CHECKED_MAIN" ]; then
     problems="$problems${problems:+; }$BASE moved from ${CHECKED_MAIN:0:7} to ${now:0:7}"
   fi
@@ -710,16 +903,99 @@ still_ready() {
 
 check_pr() {
   local pr=$1 head short main_sha changed runs name line status conclusion id notes count parsed tested tested_head
-  local i gate gstate creator description url open_threads rules rid bypass strict='' strict_rules required latest
-  local context pinned label reason missing='' unpinned='' threads_rule
+  local i k gate gstate creator description url open_threads rules rid bypass strict='' required latest
+  local context pinned label reason missing='' unpinned='' threads_rule ci_joined gate_joined strict_summary
+  local work p_pr p_main p_review p_event p_rules p_threads p_runs p_existing p_compare p_tree p_latest
+  local rc_pr=0 rc_main=0 rc_review=0 rc_event=0 rc_rules=0 rc_threads=0 rc_runs=0 rc_existing=0 rc_compare=0 rc_tree=0 rc_latest=0
+  local rids=() rid_pids=() rid_rcs=() ci_lines=() ci_statuses=() ci_conclusions=() note_pids=() note_rcs=()
   need_number "$pr"
   FAILS=0
-  read_pr "$pr" || die "could not read #$pr"
+  CACHED_FILES_HEAD='' CACHED_FILES_MAIN=''
+  work=$(mktemp -d "${TMPDIR:-/tmp}/merge-gate.XXXXXX") || die "could not create temporary directory"
+  CLEANUP_DIRS+=("$work")
+
+  # Phase 1: independent PR/base reads that do not need the head SHA yet.
+  fetch_pr "$pr" >"$work/pr" &
+  p_pr=$!
+  gh api "repos/$REPO/commits/$BASE" --jq .sha >"$work/main" &
+  p_main=$!
+  codex_bot_review "$pr" >"$work/review" &
+  p_review=$!
+  accepted_event "$pr" >"$work/event" &
+  p_event=$!
+  # shellcheck disable=SC2016 # $r is a jq variable
+  gh api --paginate "repos/$REPO/rules/branches/$BASE?per_page=100" --jq '.[]
+    | if .type == "required_status_checks" then
+        .ruleset_id as $r | .parameters.required_status_checks[]
+        | ["check", $r, .context, (.integration_id // "-")]
+      elif .type == "pull_request" then
+        ["threads", .ruleset_id, (.parameters.required_review_thread_resolution // false), "-"]
+      else empty end
+    | map(tostring) | @tsv' >"$work/rules" &
+  p_rules=$!
+  # shellcheck disable=SC2016 # GraphQL variables
+  gh api graphql --paginate -F owner="$OWNER" -F name="${REPO#*/}" -F number="$pr" -f query='
+    query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+      repository(owner: $owner, name: $name) {
+        pullRequest(number: $number) {
+          reviewThreads(first: 100, after: $endCursor) {
+            nodes { isResolved }
+            pageInfo { hasNextPage endCursor }
+          }
+        }
+      }
+    }' --jq '.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved | not) | "open"' >"$work/threads" &
+  p_threads=$!
+
+  wait "$p_pr" || rc_pr=$?
+  wait "$p_main" || rc_main=$?
+  wait "$p_review" || rc_review=$?
+  wait "$p_event" || rc_event=$?
+  wait "$p_rules" || rc_rules=$?
+  wait "$p_threads" || rc_threads=$?
+
+  [ "$rc_pr" -eq 0 ] || die "could not read #$pr"
+  [ "$rc_main" -eq 0 ] || die "could not read $BASE"
+  parse_pr "$(<"$work/pr")"
+  main_sha=$(<"$work/main")
+  rules=$(<"$work/rules")
+  open_threads=$(<"$work/threads")
+
   head=$PR_HEAD
   short=${head:0:7}
-  main_sha=$(gh api "repos/$REPO/commits/$BASE" --jq .sha) || die "could not read $BASE"
   CHECKED_HEAD=$head
   CHECKED_MAIN=$main_sha
+
+  # Phase 2: head-dependent reads plus ruleset bypass checks.
+  gh api --paginate "repos/$REPO/commits/$head/check-runs?filter=all&per_page=100" \
+    --jq '.check_runs[] | [.id, .name, .status, (.conclusion // "none"), .app.id] | @tsv' >"$work/runs" &
+  p_runs=$!
+  gate_statuses "$head" >"$work/existing" &
+  p_existing=$!
+  fetch_compare "$head" >"$work/compare" &
+  p_compare=$!
+  fetch_tree "$head" >"$work/tree" &
+  p_tree=$!
+  if [ "$rc_rules" -eq 0 ] && [ -n "$rules" ]; then
+    while IFS= read -r rid; do
+      [ -n "$rid" ] || continue
+      rids+=("$rid")
+      gh api "repos/$REPO/rulesets/$rid" --jq .current_user_can_bypass >"$work/ruleset_$rid" &
+      rid_pids+=("$!")
+    done < <(awk -F '\t' '$2 != "" && !seen[$2]++ { print $2 }' <<<"$rules")
+  fi
+
+  wait "$p_runs" || rc_runs=$?
+  wait "$p_existing" || rc_existing=$?
+  wait "$p_compare" || rc_compare=$?
+  wait "$p_tree" || rc_tree=$?
+  if [ ${#rid_pids[@]} -gt 0 ]; then
+    for k in "${!rid_pids[@]}"; do
+      rid_rcs[k]=0
+      wait "${rid_pids[$k]}" || rid_rcs[k]=$?
+    done
+  fi
+
   echo "#$pr at $head, $BASE at $main_sha"
 
   if [ "$PR_STATE" = open ] && [ "$PR_BASE" = "$BASE" ]; then
@@ -738,23 +1014,54 @@ check_pr() {
   # ci.yml writes from the merge commit's parents, names the main it used.
   # It needs exactly one note, since the pull request's own code could
   # print a second one.
-  runs=$(gh api --paginate "repos/$REPO/commits/$head/check-runs?filter=all&per_page=100" \
-    --jq '.check_runs[] | [.id, .name, .status, (.conclusion // "none"), .app.id] | @tsv') ||
-    die "could not read check runs"
-  for name in "${CI_CHECKS[@]}"; do
-    line=$(printf '%s\n' "$runs" | awk -F '\t' -v n="$name" -v a="$ACTIONS_APP_ID" '$2 == n && $5 == a' | sort -n | tail -n 1)
-    if [ -z "$line" ]; then
+  [ "$rc_runs" -eq 0 ] || die "could not read check runs"
+  runs=$(<"$work/runs")
+
+  # Phase 3: annotations for passing CI runs plus combined commit status
+  # (kept after gate_statuses so commits/$head/status sees the same order).
+  for k in "${!CI_CHECKS[@]}"; do
+    name=${CI_CHECKS[$k]}
+    line=$(awk -F '\t' -v n="$name" -v a="$ACTIONS_APP_ID" '
+      $2 == n && $5 == a && (!has || ($1 + 0) >= max) {
+        has = 1; max = $1 + 0; best = $0
+      }
+      END { if (has) print best }' <<<"$runs")
+    ci_lines[k]=$line
+    ci_statuses[k]='' ci_conclusions[k]='' note_pids[k]='' note_rcs[k]=0
+    if [ -n "$line" ]; then
+      IFS=$'\t' read -r id _ status conclusion _ <<<"$line"
+      ci_statuses[k]=$status
+      ci_conclusions[k]=$conclusion
+      if [ "$status" = completed ] && [ "$conclusion" = success ]; then
+        gh api --paginate "repos/$REPO/check-runs/$id/annotations?per_page=100" \
+          --jq '.[] | select(.title == "Tested merge") | .message | gsub("\n"; " ")' </dev/null >"$work/notes_$k" &
+        note_pids[k]=$!
+      fi
+    fi
+  done
+  gh api --paginate "repos/$REPO/commits/$head/status?per_page=100" \
+    --jq '.statuses[] | [(.context | ascii_downcase), .state] | @tsv' >"$work/latest" &
+  p_latest=$!
+
+  for k in "${!CI_CHECKS[@]}"; do
+    if [ -n "${note_pids[$k]}" ]; then
+      wait "${note_pids[$k]}" || note_rcs[k]=$?
+    fi
+  done
+  wait "$p_latest" || rc_latest=$?
+
+  for k in "${!CI_CHECKS[@]}"; do
+    name=${CI_CHECKS[$k]}
+    if [ -z "${ci_lines[$k]}" ]; then
       row fail "$name" "no run on $short"
       continue
     fi
-    IFS=$'\t' read -r id _ status conclusion _ <<<"$line"
-    if [ "$status" != completed ] || [ "$conclusion" != success ]; then
-      row fail "$name" "$status, $conclusion"
+    if [ "${ci_statuses[$k]}" != completed ] || [ "${ci_conclusions[$k]}" != success ]; then
+      row fail "$name" "${ci_statuses[$k]}, ${ci_conclusions[$k]}"
       continue
     fi
-    notes=$(gh api --paginate "repos/$REPO/check-runs/$id/annotations?per_page=100" \
-      --jq '.[] | select(.title == "Tested merge") | .message | gsub("\n"; " ")' </dev/null) ||
-      die "could not read annotations"
+    [ "${note_rcs[$k]}" -eq 0 ] || die "could not read annotations"
+    notes=$(<"$work/notes_$k")
     count=$(count_lines "$notes")
     parsed=$(printf '%s\n' "$notes" | sed -n 's/^main \([0-9a-f]\{40\}\), pull request head \([0-9a-f]\{40\}\)$/\1 \2/p')
     read -r tested tested_head <<<"${parsed:-none none}"
@@ -774,15 +1081,19 @@ check_pr() {
   # owner's newer failure counts before the workflow catches up. Only the
   # merge gate workflow and the owner post these; anyone else who can post
   # a status (someone given write access, an installed app) does not count.
-  decide_gates "$pr" || die "could not read what the gates depend on"
+  if [ "$rc_existing" -ne 0 ] || [ "$rc_review" -ne 0 ] || [ "$rc_event" -ne 0 ] ||
+    [ "$rc_compare" -ne 0 ] || [ "$rc_tree" -ne 0 ]; then
+    die "could not read what the gates depend on"
+  fi
+  decide_gates "$pr" prefetched "$work" || die "could not read what the gates depend on"
   for i in "${!GATES[@]}"; do
     gate=${GATES[i]}
-    line=$(printf '%s\n' "$EXISTING" | awk -F '\t' -v c="merge-gate/$gate" '$1 == c')
-    if [ -z "$line" ]; then
+    find_existing "$gate"
+    if [ "$EX_FOUND" = no ]; then
       row fail "merge-gate/$gate" "no status on $short; it is now ${D_STATE[i]}: ${D_DESC[i]}"
       continue
     fi
-    IFS=$'\t' read -r _ gstate creator description url _ <<<"$line"
+    gstate=$EX_STATE creator=$EX_CREATOR description=$EX_DESC url=$EX_URL
     if [ "$url" != - ]; then
       description="$description ($url)"
     fi
@@ -801,19 +1112,10 @@ check_pr() {
 
   # Each required check, and each rule on resolving conversations, with the
   # ruleset it comes from.
-  # shellcheck disable=SC2016 # $r is a jq variable
-  rules=$(gh api --paginate "repos/$REPO/rules/branches/$BASE?per_page=100" --jq '.[]
-    | if .type == "required_status_checks" then
-        .ruleset_id as $r | .parameters.required_status_checks[]
-        | ["check", $r, .context, (.integration_id // "-")]
-      elif .type == "pull_request" then
-        ["threads", .ruleset_id, (.parameters.required_review_thread_resolution // false), "-"]
-      else empty end
-    | map(tostring) | @tsv') || die "could not read the $BASE rules"
+  [ "$rc_rules" -eq 0 ] || die "could not read the $BASE rules"
   required=$(printf '%s\n' "$rules" | awk 'BEGIN { FS = OFS = "\t" } $1 == "check" { print $3, $4 }' | sort -u)
-  latest=$(gh api --paginate "repos/$REPO/commits/$head/status?per_page=100" \
-    --jq '.statuses[] | [(.context | ascii_downcase), .state] | @tsv') ||
-    die "could not read statuses"
+  [ "$rc_latest" -eq 0 ] || die "could not read statuses"
+  latest=$(<"$work/latest")
   # Every required check as GitHub counts it. The rows above already cover
   # a CI job's check run from GitHub Actions and a gate's statuses (the end
   # of this reads them again), so for those pairs this looks only for a
@@ -843,19 +1145,7 @@ check_pr() {
     fi
   done <<<"$required"
 
-  # shellcheck disable=SC2016 # GraphQL variables
-  open_threads=$(gh api graphql --paginate -F owner="$OWNER" -F name="${REPO#*/}" -F number="$pr" -f query='
-    query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
-      repository(owner: $owner, name: $name) {
-        pullRequest(number: $number) {
-          reviewThreads(first: 100, after: $endCursor) {
-            nodes { isResolved }
-            pageInfo { hasNextPage endCursor }
-          }
-        }
-      }
-    }' --jq '.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved | not) | "open"') ||
-    die "could not read review threads"
+  [ "$rc_threads" -eq 0 ] || die "could not read review threads"
   count=$(count_lines "$open_threads")
   if [ "$count" = 0 ]; then
     row pass "review conversations resolved" ""
@@ -871,33 +1161,53 @@ check_pr() {
 
   # A rule counts here only if it comes from a ruleset that whoever runs
   # this cannot bypass: gh pr merge --admin skips the others.
-  for rid in $(printf '%s\n' "$rules" | cut -f 2 | sort -u); do
-    bypass=$(gh api "repos/$REPO/rulesets/$rid" --jq .current_user_can_bypass) || die "could not read ruleset $rid"
-    if [ "$bypass" = never ]; then
-      strict="$strict $rid"
-    fi
-  done
-  strict_rules=$(printf '%s\n' "$rules" | awk -F '\t' -v ids="$strict" '
-    BEGIN { n = split(ids, a, " "); for (i = 1; i <= n; i++) keep[a[i]] = 1 }
-    $2 in keep')
-  for context in "${CI_CHECKS[@]}" "${GATES[@]/#/merge-gate/}"; do
-    if [ -z "$(printf '%s\n' "$strict_rules" | awk -F '\t' -v c="$context" '$1 == "check" && $3 == c')" ]; then
-      missing="$missing${missing:+, }$context"
-      continue
-    fi
-    case $context in
-      merge-gate/*) ;;
-      *)
-        if [ -z "$(printf '%s\n' "$strict_rules" | awk -F '\t' -v c="$context" -v a="$ACTIONS_APP_ID" '$1 == "check" && $3 == c && $4 == a')" ]; then
-          unpinned="$unpinned${unpinned:+, }$context"
-        fi
-        ;;
-    esac
-  done
-  threads_rule=false
-  if [ -n "$(printf '%s\n' "$strict_rules" | awk -F '\t' '$1 == "threads" && $3 == "true"')" ]; then
-    threads_rule=true
+  if [ ${#rids[@]} -gt 0 ]; then
+    for k in "${!rids[@]}"; do
+      rid=${rids[$k]}
+      [ "${rid_rcs[$k]}" -eq 0 ] || die "could not read ruleset $rid"
+      bypass=$(<"$work/ruleset_$rid")
+      if [ "$bypass" = never ]; then
+        strict="$strict $rid"
+      fi
+    done
   fi
+  rm -rf "$work"
+
+  ci_joined=$(IFS=$'\t'; printf '%s' "${CI_CHECKS[*]}")
+  gate_joined=$(IFS=$'\t'; printf '%s' "${GATES[*]/#/merge-gate/}")
+  strict_summary=$(awk -F '\t' -v ids="$strict" -v app="$ACTIONS_APP_ID" -v ci="$ci_joined" -v gates="$gate_joined" '
+    BEGIN {
+      n = split(ids, a, " ")
+      for (i = 1; i <= n; i++) if (a[i] != "") keep[a[i]] = 1
+      threads = "false"
+    }
+    $2 in keep {
+      if ($1 == "check") {
+        has_check[$3] = 1
+        if ($4 == app) pinned[$3] = 1
+      } else if ($1 == "threads" && $3 == "true") {
+        threads = "true"
+      }
+    }
+    END {
+      missing = ""
+      unpinned = ""
+      nc = split(ci, ca, "\t")
+      for (i = 1; i <= nc; i++) {
+        c = ca[i]
+        if (!(c in has_check)) missing = missing (missing != "" ? ", " : "") c
+        else if (!(c in pinned)) unpinned = unpinned (unpinned != "" ? ", " : "") c
+      }
+      ng = split(gates, ga, "\t")
+      for (i = 1; i <= ng; i++) {
+        c = ga[i]
+        if (!(c in has_check)) missing = missing (missing != "" ? ", " : "") c
+      }
+      print (missing != "" ? missing : "-") "\t" (unpinned != "" ? unpinned : "-") "\t" threads
+    }' <<<"$rules")
+  IFS=$'\t' read -r missing unpinned threads_rule <<<"$strict_summary"
+  [ "$missing" != - ] || missing=''
+  [ "$unpinned" != - ] || unpinned=''
   if [ -z "$missing$unpinned" ] && [ "$threads_rule" = true ]; then
     row pass "GitHub enforces all of this" "a ruleset you cannot bypass requires every check above"
   else
