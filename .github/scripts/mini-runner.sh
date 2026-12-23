@@ -97,23 +97,30 @@ unregister() {
 # so none of these can be running a job. All pages are read before any
 # removal, since a removal moves the later entries up a page.
 unregister_leftovers() {
-  local runners count id ids='' page=1
+  local runners page_ids count id ids='' page=1 failed=0
   while [ "$page" -le 50 ]; do
     runners=$(github_curl GET "actions/runners?per_page=100&page=$page" -f) || {
       log "could not list runners"
       return 1
     }
-    ids="$ids $(printf '%s' "$runners" | /usr/bin/jq -r --arg p "$NAME_PATTERN" \
-      '.runners[] | select(.name | test($p)) | .id')"
-    count=$(printf '%s' "$runners" | /usr/bin/jq '.runners | length')
-    # A short page is the last; so is one jq could not read.
-    [ "${count:-0}" -ge 100 ] 2>/dev/null || break
+    page_ids=$(printf '%s' "$runners" | /usr/bin/jq -r --arg p "$NAME_PATTERN" \
+      '.runners[] | select(.name | test($p)) | .id') || {
+      log "could not read runners list from GitHub"
+      return 1
+    }
+    count=$(printf '%s' "$runners" | /usr/bin/jq -e '.runners | length') || {
+      log "could not read runner count from GitHub"
+      return 1
+    }
+    ids="$ids $page_ids"
+    [ "$count" -ge 100 ] 2>/dev/null || break
     page=$((page + 1))
   done
   for id in $ids; do
     log "removing runner $id, left from an earlier pass"
-    unregister "$id"
+    unregister "$id" || failed=1
   done
+  return "$failed"
 }
 
 # Waits up to 30 s for all the given processes to exit, then ends the rest.
@@ -159,7 +166,7 @@ remove_vm() {
   local name=$1 vms pid
   local pids=()
   shift
-  "$TART" stop "$name" --timeout 10 >/dev/null 2>&1
+  "$TART" stop "$name" --timeout 0 >/dev/null 2>&1
   pids=(${@+"$@"})
   while read -r pid; do
     pids+=("$pid")
@@ -197,7 +204,7 @@ remove_leftovers() {
 }
 
 one_job() {
-  local name response config id run_pid exec_pid runner_log started ready
+  local name response config id run_pid exec_pid runner_log started ready boot_deadline
   local result=0
   name="mini-$(date '+%Y%m%d-%H%M%S')"
   runner_log="$LOG_DIR/$name.log"
@@ -229,13 +236,14 @@ one_job() {
   run_pid=$!
 
   ready=
-  for _ in $(seq 60); do
+  boot_deadline=$((SECONDS + 300))
+  while [ "$SECONDS" -lt "$boot_deadline" ]; do
     if "$TART" exec "$name" true 2>/dev/null; then
       ready=1
       break
     fi
     kill -0 "$run_pid" 2>/dev/null || break
-    sleep 5
+    sleep 1
   done
   if [ -z "$ready" ]; then
     log "$name did not boot"
@@ -267,23 +275,31 @@ one_job() {
       log "$name stopped on its own"
       break
     fi
-    sleep 10
+    sleep 2
   done
   log "$name: $(grep 'completed with result' "$runner_log" | tail -n 1)"
   remove_vm "$name" "$exec_pid" "$run_pid" || result=1
   # Also when the job ran: a runner whose VM stopped mid-job is still
   # registered.
-  unregister "$id"
+  if ! unregister "$id"; then
+    need_unregister_leftovers=1
+  fi
   return "$result"
 }
 
+need_unregister_leftovers=1
 while :; do
   # A failed pass waits a minute, so a missing token, a GitHub outage or a
   # clone that won't delete doesn't turn into a tight loop. While a clone
   # is left, no new job starts.
   if remove_leftovers; then
-    unregister_leftovers
-    one_job && continue
+    if [ "$need_unregister_leftovers" -ne 0 ] && unregister_leftovers; then
+      need_unregister_leftovers=0
+    fi
+    if one_job; then
+      continue
+    fi
   fi
+  need_unregister_leftovers=1
   sleep 60
 done

@@ -91,7 +91,6 @@ jobs:
           # Nightly tags of this commit. The workflow makes lightweight
           # tags, so each ref names the commit itself.
           refs="$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/nightly-" --jq '.[] | "\(.ref) \(.object.sha)"')"
-          releases="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')"
           while read -r ref sha; do
             [[ "$ref" =~ ^refs/tags/nightly-[0-9]{8}-${sha12}$ ]] || continue
             tag="${ref#refs/tags/}"
@@ -99,12 +98,20 @@ jobs:
               echo "tag $tag points at $sha, not $GITHUB_SHA. Nothing was built or published." >&2
               exit 1
             fi
-            if grep -qxF "$tag" <<< "$releases"; then
+            err_file="$(mktemp)"
+            if release_tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '.tag_name' 2>"$err_file")" && [[ "$release_tag" == "$tag" ]]; then
+              rm -f "$err_file"
               echo "$GITHUB_SHA already has the nightly $tag. Nothing to build."
               printf 'channel=nightly\nbuild=false\n' >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            echo "tag $tag exists but has no release. Rerun the failed jobs of the run that made it, or delete the tag; nothing was built or published." >&2
+            err="$(<"$err_file")"
+            rm -f "$err_file"
+            if [[ "$err" == *"HTTP 404"* ]]; then
+              echo "tag $tag exists but has no release. Rerun the failed jobs of the run that made it, or delete the tag; nothing was built or published." >&2
+            else
+              echo "could not check release for tag $tag: $err" >&2
+            fi
             exit 1
           done <<< "$refs"
           tag="nightly-$(date -u +%Y%m%d)-$sha12"
@@ -174,6 +181,8 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
           HOMEBREW_NO_ENV_HINTS: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+          HOMEBREW_NO_ANALYTICS: "1"
         run: |
           if ! brew list --versions tmux >/dev/null 2>&1; then
             brew install tmux

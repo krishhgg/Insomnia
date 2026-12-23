@@ -149,6 +149,8 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
           HOMEBREW_NO_ENV_HINTS: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+          HOMEBREW_NO_ANALYTICS: "1"
         run: |
           if ! brew list --versions tmux >/dev/null 2>&1; then
             brew install tmux
@@ -253,7 +255,7 @@ jobs:
           cat "$dump/index.tsv"
           echo "::endgroup::"
           cd "$dump" || exit 1
-          cut -f1 index.tsv | tr '\n' '\0' | xargs -0 "$tools/shellcheck"
+          cut -f1 index.tsv | tr '\n' '\0' | xargs -0 -n 1 -P "$(sysctl -n hw.ncpu)" "$tools/shellcheck"
 
   shellcheck:
     name: ShellCheck scripts
@@ -319,7 +321,7 @@ jobs:
                 ;;
             esac
           done
-          "$shellcheck" --shell=bash scripts/*.sh .github/scripts/*.sh
+          printf '%s\0' scripts/*.sh .github/scripts/*.sh | xargs -0 -n 1 -P "$(nproc)" "$shellcheck" --shell=bash
 
       - name: Test the check of what ShellCheck directives hide
         run: SHELLCHECK="$RUNNER_TEMP/shellcheck/shellcheck" bash .github/scripts/shellcheck-hidden-test.sh
@@ -404,20 +406,21 @@ jobs:
           "$RUNNER_TEMP/actionlint/actionlint" -no-color
 
       - name: Install zizmor
-        # A private venv; pip refuses the install unless the downloaded wheel
-        # matches the pinned hash. -I keeps the checkout off Python's path,
-        # so a venv.py on a pull request's branch can't stand in for venv.
+        # Download the pinned PyPI wheel, verify its digest, and unpack the
+        # standalone zizmor binary directly without creating a Python venv.
         run: |
-          python3 --version
-          python3 -I -m venv "$RUNNER_TEMP/zizmor"
-          printf 'zizmor==%s --hash=sha256:%s\n' "$ZIZMOR_VERSION" "$ZIZMOR_SHA256" > "$RUNNER_TEMP/zizmor-requirements.txt"
-          "$RUNNER_TEMP/zizmor/bin/pip" install --require-hashes --only-binary=:all: --no-deps \
-            -r "$RUNNER_TEMP/zizmor-requirements.txt"
-          "$RUNNER_TEMP/zizmor/bin/zizmor" --version
+          tools="$RUNNER_TEMP/zizmor"
+          mkdir -p "$tools"
+          curl -sSfL --retry 3 -o "$tools/zizmor.whl" \
+            "https://files.pythonhosted.org/packages/py3/z/zizmor/zizmor-${ZIZMOR_VERSION}-py3-none-manylinux_2_28_x86_64.whl"
+          echo "${ZIZMOR_SHA256}  $tools/zizmor.whl" | sha256sum -c -
+          unzip -qjo "$tools/zizmor.whl" "zizmor-${ZIZMOR_VERSION}.data/scripts/zizmor" -d "$tools"
+          chmod +x "$tools/zizmor"
+          "$tools/zizmor" --version
 
       - name: Run zizmor
         env:
           # The online audits (impostor commits, known vulnerable actions)
           # read public action repositories; the read-only job token is enough.
           GH_TOKEN: ${{ github.token }}
-        run: '"$RUNNER_TEMP/zizmor/bin/zizmor" --no-progress --color never .'
+        run: '"$RUNNER_TEMP/zizmor/zizmor" --no-progress --color never .'

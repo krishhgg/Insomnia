@@ -190,25 +190,42 @@ final class ReleaseWorkflowTests: XCTestCase {
         let tag = "nightly-20261009-0123456789ab"
         let olderRef = "refs/tags/nightly-20261008-fedcba987654 fedcba9876543210fedcba9876543210fedcba98"
         let olderRelease = "nightly-20261008-fedcba987654"
-        // The stub prints what the script's two `gh api` calls would print
-        // after their jq filters, and fails any other call.
+        // The stub prints what the script's matching-refs and single-tag
+        // release `gh api` calls would print after their jq filters, and fails
+        // any other call (such as paginating all releases).
         let stub = """
-            if [[ $# -eq 5 && $1 == api && $2 == --paginate && $4 == --jq ]]; then
-              case "$3" in
-                repos/krishhgg/Insomnia/git/matching-refs/tags/nightly-) exec /bin/cat "$here/refs" ;;
-                "repos/krishhgg/Insomnia/releases?per_page=100") exec /bin/cat "$here/releases" ;;
+            if [[ $# -eq 5 && $1 == api && $2 == --paginate && $4 == --jq && $3 == repos/krishhgg/Insomnia/git/matching-refs/tags/nightly- ]]; then
+              exec /bin/cat "$here/refs"
+            fi
+            if [[ $# -eq 4 && $1 == api && $3 == --jq && $4 == .tag_name ]]; then
+              case "$2" in
+                repos/krishhgg/Insomnia/releases/tags/*)
+                  tag="${2#repos/krishhgg/Insomnia/releases/tags/}"
+                  if [[ -e "$here/release-error" ]]; then
+                    /bin/cat "$here/release-error" >&2
+                    exit 1
+                  fi
+                  if /usr/bin/grep -qxF "$tag" "$here/releases"; then
+                    printf '%s\\n' "$tag"
+                    exit 0
+                  fi
+                  echo "gh: Not Found (HTTP 404)" >&2
+                  exit 1 ;;
               esac
             fi
             """
-        func plan(refs: [String], releases: [String]) throws -> StepResult {
-            try runStep(script, gh: stub,
-                        files: ["refs": refs.map { $0 + "\n" }.joined(), "releases": releases.map { $0 + "\n" }.joined()],
-                        environment: ["EVENT": "schedule", "NIGHTLY_INPUT": "", "GITHUB_REF": "refs/heads/main", "GITHUB_SHA": sha])
+        func plan(refs: [String], releases: [String], releaseError: String? = nil) throws -> StepResult {
+            var files = ["refs": refs.map { $0 + "\n" }.joined(), "releases": releases.map { $0 + "\n" }.joined()]
+            if let releaseError { files["release-error"] = releaseError + "\n" }
+            return try runStep(script, gh: stub, files: files,
+                               environment: ["EVENT": "schedule", "NIGHTLY_INPUT": "", "GITHUB_REF": "refs/heads/main", "GITHUB_SHA": sha])
         }
 
         var r = try plan(refs: [olderRef, "refs/tags/\(tag) \(sha)"], releases: ["v0.1.0", olderRelease, tag])
         XCTAssertEqual(r.status, 0, r.stderr)
         XCTAssertEqual(r.output, "channel=nightly\nbuild=false\n", "a published nightly of this commit is skipped")
+        XCTAssertEqual(r.calls.count, 2, "matching-refs plus one direct release-by-tag lookup: \(r.calls)")
+        XCTAssertTrue(r.calls[1].contains("repos/krishhgg/Insomnia/releases/tags/\(tag)"), "\(r.calls)")
 
         // A release whose name only starts with the tag is not its release.
         r = try plan(refs: [olderRef, "refs/tags/\(tag) \(sha)"], releases: ["v0.1.0", olderRelease, "\(tag)-rc"])
@@ -216,17 +233,26 @@ final class ReleaseWorkflowTests: XCTestCase {
         XCTAssertEqual(r.output, "", "no outputs, so nothing is built")
         XCTAssertTrue(r.stderr.contains("tag \(tag) exists but has no release"), r.stderr)
 
+        // A non-404 API failure fails closed without misreporting a missing release.
+        r = try plan(refs: [olderRef, "refs/tags/\(tag) \(sha)"], releases: [], releaseError: "gh: Internal Server Error (HTTP 500)")
+        XCTAssertEqual(r.status, 1, "a release lookup error stops the run")
+        XCTAssertEqual(r.output, "", "no outputs, so nothing is built")
+        XCTAssertTrue(r.stderr.contains("could not check release for tag \(tag)"), r.stderr)
+        XCTAssertFalse(r.stderr.contains("has no release"), r.stderr)
+
         let foreign = "0123456789ab" + String(repeating: "f", count: 28)
         r = try plan(refs: ["refs/tags/\(tag) \(foreign)"], releases: [tag])
         XCTAssertEqual(r.status, 1, "a tag of another commit with the same first 12 characters stops the run")
         XCTAssertEqual(r.output, "", "no outputs, so nothing is built")
         XCTAssertTrue(r.stderr.contains("tag \(tag) points at \(foreign), not \(sha)"), r.stderr)
+        XCTAssertEqual(r.calls.count, 1, "no release lookup when the tag points at another commit: \(r.calls)")
 
         // A tag whose name only starts with this commit's nightly name is not its nightly.
         r = try plan(refs: [olderRef, "refs/tags/\(tag)-x \(sha)"], releases: ["v0.1.0", olderRelease])
         XCTAssertEqual(r.status, 0, r.stderr)
         XCTAssertNotNil(r.output.range(of: #"^channel=nightly\nbuild=true\ntag=nightly-[0-9]{8}-0123456789ab\n$"#, options: .regularExpression),
                         "a commit with no nightly gets a new tag: \(r.output)")
+        XCTAssertEqual(r.calls.count, 1, "no release lookup when the commit has no nightly tag: \(r.calls)")
     }
 
     /// Runs the nightly job's last step with a stub `gh`. The tag is created
