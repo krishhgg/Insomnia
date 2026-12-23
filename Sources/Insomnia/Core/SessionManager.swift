@@ -178,19 +178,21 @@ final class SessionManager {
 
     var isActive: Bool { session != nil }
 
+    var endIsRunning: Bool { endsRunning > 0 }
+
     /// An end runs now or is owed (`pendingEnd`), whoever asked for it: the
     /// user, the timer, a floor, `--session end`, a reconcile or a failed
     /// start. True from the request until the end restores sleep or leaves
     /// what is left to the recovery agent, through every retry. The Compact
     /// panel and the popover show Ending… while it lasts.
-    var isEnding: Bool { endsRunning > 0 || pendingEnd != nil }
+    var isEnding: Bool { endIsRunning || pendingEnd != nil }
 
     /// The end owed changed nothing and nothing runs it now: the session is
     /// still active, after a busy lock (retried in `recoveryRetryDelay`),
     /// an unreadable state.json (waits for a person) or a command holding
     /// the lock (retried when it exits). Asking for the end again tries it
     /// at once.
-    var endIsWaiting: Bool { endsRunning == 0 && pendingEnd != nil && session != nil }
+    var endIsWaiting: Bool { !endIsRunning && pendingEnd != nil && session != nil }
 
     /// Journal edits owed by a freeze that `LidActions` undid because the
     /// write confirming it failed (`clearUndoneFreeze`).
@@ -524,7 +526,7 @@ final class SessionManager {
 
     @ObservationIgnored private var deadlineTimer: Timer?
     @ObservationIgnored private var countdownTimer: Timer?
-    @ObservationIgnored private var retryTimer: Timer?
+    @ObservationIgnored private(set) var retryTimer: Timer?
     /// True from the moment every display sleeps until one wakes. Kept
     /// across sessions: it is the displays' state, not the session's. The
     /// status item watches it to stop its own tick for a pending start.
@@ -1625,7 +1627,9 @@ final class SessionManager {
             )
             scheduleEndRetry(reason)
         case .incomplete(agentArmed: false), .sessionRetained:
-            scheduleEndRetry(reason)
+            // The restore scheduled the retry when it notified the user.
+            // Restarting that timer after a slow sleep check delays it.
+            break
         case .journalUnreadable:
             // No timer: a broken file does not heal by itself. The end stays
             // pending, so new starts are refused and quit is deferred, until
@@ -1966,9 +1970,7 @@ final class SessionManager {
                 retry = "Insomnia retries in \(Int(recoveryRetryDelay)) s; do not quit until it is restored."
             }
             notifier.post(title: Self.incompleteTitle, body: "\(detail). \(retry)")
-            // Reconcile and a failed start reach here without `end()`; the
-            // retry is scheduled here so they are covered too (rescheduling
-            // from `end()` is harmless).
+            // Reconcile and a failed start reach here without `end()`.
             if !agentCanFinish { scheduleEndRetry(reason) }
             return .incomplete(agentArmed: agentCanFinish)
         }

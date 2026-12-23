@@ -654,7 +654,7 @@ final class StillRunningCommandTests: XCTestCase {
         XCTAssertFalse(try lockIsHeld())
     }
 
-    func testFailedResumeChecksUnclaimedSleepAfterTheStuckRestoreExits() async throws {
+    private func failedResumeWithStuckRestore() async throws -> SessionManager {
         let now = h.clock.now
         try h.store.saveSession(Session(startedAt: now, endsAt: now.addingTimeInterval(60)))
         var state = RuntimeState()
@@ -664,15 +664,19 @@ final class StillRunningCommandTests: XCTestCase {
         h.guardFake.lowPowerOn = true
         h.guardFake.sleepDisabled = true
         h.guardFake.stillRunning = ["lowpowermode 0"]
-        let m = h.makeManager()
+        let m = h.makeManager(retryDelay: 30)
 
         await m.reconcile()
         await m.recheckForeignSleep()
         XCTAssertEqual(m.pendingEnd, .recoveryUnavailable)
         XCTAssertEqual(h.guardFake.calls, ["lowpowermode 0"])
         XCTAssertEqual(try h.store.loadState(), state)
-
         h.guardFake.stillRunning = []
+        return m
+    }
+
+    func testFailedResumeChecksUnclaimedSleepAfterTheStuckRestoreExits() async throws {
+        let m = try await failedResumeWithStuckRestore()
         h.guardFake.exitStuckCommands()
         await waitUntil("pending end never retried") { m.pendingEnd == nil }
         XCTAssertEqual(h.guardFake.calls, ["lowpowermode 0", "pmset -g"])
@@ -680,6 +684,38 @@ final class StillRunningCommandTests: XCTestCase {
         XCTAssertEqual(try h.store.loadState(), .clean)
         XCTAssertEqual(m.foreignSleepWarning, SessionManager.foreignSleepLine)
         XCTAssertEqual(h.notifier.posts.map(\.title), [SessionManager.commandRunningTitle, "Session ended", SessionManager.foreignSleepTitle])
+    }
+
+    func testSlowSleepCheckKeepsTheRetryPromisedByTheFailedRestore() async throws {
+        let m = try await failedResumeWithStuckRestore()
+        let read = AsyncGate()
+        h.guardFake.lockedReadGate = read
+        h.guardFake.throwOn = ["lowpowermode 0"]
+        h.guardFake.exitStuckCommands(status: 1)
+        await read.waitUntilStarted()
+
+        let retry = m.retryTimer
+        let promised = retry?.fireDate
+        XCTAssertEqual(h.notifier.posts.last?.title, SessionManager.incompleteTitle)
+        XCTAssertTrue(h.notifier.posts.last?.body.contains("Insomnia retries in 30 s") == true)
+        await read.open()
+        await waitUntil("the end never finished checking sleep") { !m.endIsRunning }
+        XCTAssertEqual(m.pendingEnd, .recoveryUnavailable)
+        XCTAssertEqual(m.retryTimer?.fireDate, promised)
+        XCTAssertTrue(try XCTUnwrap(retry).isValid)
+        XCTAssertEqual(try h.store.loadState()?.lowPowerSetByUs, true)
+
+        h.guardFake.throwOn = []
+        try XCTUnwrap(m.retryTimer).fire()
+        await waitUntil("the promised retry never finished") { m.pendingEnd == nil }
+        XCTAssertNil(m.retryTimer)
+        XCTAssertEqual(m.endTicket, 2)
+        XCTAssertEqual(h.guardFake.calls, ["lowpowermode 0", "lowpowermode 0", "pmset -g", "lowpowermode 0"])
+        XCTAssertTrue(h.guardFake.sleepDisabled)
+        XCTAssertEqual(try h.store.loadState(), .clean)
+        XCTAssertEqual(h.notifier.posts.map(\.title), [
+            SessionManager.commandRunningTitle, SessionManager.incompleteTitle, SessionManager.foreignSleepTitle, "Session ended"
+        ])
     }
 
     /// Reconcile re-applying sleep for a session found on disk, with that
