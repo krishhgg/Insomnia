@@ -145,7 +145,8 @@ final class FakeSleepGuard: SleepGuarding, @unchecked Sendable {
         get { lock.withLock { _lowPowerGate } }
         set { lock.withLock { _lowPowerGate = newValue } }
     }
-    /// Holds `disablesleep 1` after the call is recorded, before it takes effect.
+    /// Holds `disablesleep 1` after the call is recorded, before it takes
+    /// effect or is reported as still running.
     var sleepGate: AsyncGate? {
         get { lock.withLock { _sleepGate } }
         set { lock.withLock { _sleepGate = newValue } }
@@ -267,7 +268,12 @@ final class FakeSleepGuard: SleepGuarding, @unchecked Sendable {
 
     func setSleepDisabled(_ disabled: Bool) async throws {
         if !disabled { lock.withLock { _restoreCalledAt = Date() } }
-        try record("disablesleep \(disabled ? 1 : 0)")
+        do {
+            try record("disablesleep \(disabled ? 1 : 0)")
+        } catch let still as CommandStillRunningError {
+            if disabled, let gate = sleepGate { await gate.wait() }
+            throw still
+        }
         if disabled, let gate = sleepGate { await gate.wait() }
         if !disabled, let gate = restoreGate { await gate.wait() }
         sleepDisabled = disabled
