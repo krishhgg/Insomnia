@@ -1412,7 +1412,14 @@ final class SessionManager {
         // again drops that reconcile, and takes over its check.
         await settleEarlierCommand()
         if case .success(true) = started { return true }
+        if closedLidSleepOwed { sleepClosedLidIfOwed() }
         return false
+    }
+
+    /// Store writes whole seconds. A start or extension can still have a
+    /// fraction of a second left in memory when its deadline on disk passes.
+    private func deadlinePassed(_ s: Session) -> Bool {
+        s.endsAt.timeIntervalSince1970.rounded(.down) <= clock().timeIntervalSince1970
     }
 
     private func performStart(duration: TimeInterval, ticket: Int) async -> Bool {
@@ -1474,6 +1481,13 @@ final class SessionManager {
             Log.info("start abandoned before disabling sleep: end requested meanwhile")
             return false
         }
+        // No command has run. Undoing the provisional claim with pmset
+        // could clear sleep disabled by someone else.
+        guard !deadlinePassed(new) else {
+            rollBackStart(journal: journalBefore, session: sessionBefore)
+            fail("session not started: its time ran out while arming the recovery agent")
+            return false
+        }
 
         do {
             try await sleepGuard.setSleepDisabled(true)
@@ -1482,11 +1496,14 @@ final class SessionManager {
             // may run beside this one. session.json and the journal stay as
             // written (the backstop honours that deadline if Insomnia dies);
             // the start is undone like an end once the command has exited.
-            stopTransaction(for: still, thenEnd: .startFailed)
+            let reason: EndReason? = if endTicket != ticket { nil }
+                else { deadlinePassed(new) ? requestTimerEnd() : .startFailed }
+            stopTransaction(for: still, thenEnd: reason)
             return false
         } catch {
             fail("could not disable sleep: \(error.localizedDescription)")
-            _ = await performEnd(reason: .startFailed)
+            guard endTicket == ticket else { return false }
+            _ = await performEnd(reason: deadlinePassed(new) ? requestTimerEnd() : .startFailed)
             return false
         }
         guard endTicket == ticket else {
@@ -1494,6 +1511,10 @@ final class SessionManager {
             // requested runs next and restores from that journal; the session
             // is never surfaced.
             Log.info("start abandoned after disabling sleep: end requested meanwhile; journal left for it")
+            return false
+        }
+        guard !deadlinePassed(new) else {
+            _ = await performEnd(reason: requestTimerEnd())
             return false
         }
 
@@ -1532,6 +1553,7 @@ final class SessionManager {
         let ticket = endTicket
         let extended = await exclusive("extend") { await self.performExtend(by: extra, ticket: ticket) }
         if case .success(true) = extended { return true }
+        if closedLidSleepOwed { sleepClosedLidIfOwed() }
         return false
     }
 
@@ -1555,6 +1577,11 @@ final class SessionManager {
         }
         guard endTicket == ticket, session == current else {
             Log.info("extend abandoned: end requested meanwhile")
+            return false
+        }
+        guard !deadlinePassed(updated) else {
+            // A lowered cap can make the proposed end earlier than the old one.
+            if deadlinePassed(current) { _ = await performEnd(reason: requestTimerEnd()) }
             return false
         }
         do {
@@ -1811,6 +1838,15 @@ final class SessionManager {
         }
         RunLoop.main.add(timer, forMode: .common)
         closedLidSleepRetry = timer
+    }
+
+    /// A timer end inside a transaction cannot queue behind itself. As in
+    /// end(reason:), invalidate older requests now and ask for a closed
+    /// lid's sleep once the recovery lock is free.
+    private func requestTimerEnd() -> EndReason {
+        endTicket += 1
+        oweClosedLidSleep()
+        return .timer
     }
 
     private func performEnd(reason: EndReason) async -> EndOutcome {
@@ -3078,8 +3114,26 @@ final class SessionManager {
         }
     }
 
+    private func endAfterFailedResume() async {
+        // An end queued behind reconcile owns the restore and its notification.
+        // Leave the session in place so that end records its own reason.
+        guard endsRunning == 0 else { return await reportSleepDisabledWithoutAClaim() }
+        _ = await performEnd(reason: .recoveryUnavailable)
+    }
+
+    /// Recovery stops for an end queued behind it. That end undoes only what
+    /// the journal claims, so with no claim nothing else would report sleep
+    /// that something other than Insomnia disabled.
+    private func reportSleepDisabledWithoutAClaim() async {
+        guard !state.sleepDisabledByUs else { return }
+        do {
+            if try await sleepGuard.isSleepDisabled() { reportForeignSleepDisable() }
+        } catch {
+            Log.error("reconcile: sleep check failed: \(error.localizedDescription)")
+        }
+    }
+
     private func performReconcile() async {
-        let now = clock()
         keptSessionFile = nil
         var onDisk: Session?
         do {
@@ -3107,7 +3161,7 @@ final class SessionManager {
             onDisk = nil
         }
 
-        if let s = onDisk, !s.isExpired(at: now) {
+        resume: if let s = onDisk, !s.isExpired(at: clock()) {
             // Step 2: valid session. Arm first, then journal, then hold
             // sleep. Any failure ends the session rather than holding sleep
             // with nothing guaranteed to release it.
@@ -3116,9 +3170,16 @@ final class SessionManager {
                 try await backstop.arm()
             } catch {
                 fail("could not arm recovery agent for the session on disk: \(error.localizedDescription); ending it")
-                _ = await performEnd(reason: .recoveryUnavailable)
+                if s.isExpired(at: clock()) { break resume }
+                await endAfterFailedResume()
                 return
             }
+            // Fall through to the expired-session restore before claiming
+            // sleep. Only a claim already in the journal can be undone.
+            if s.isExpired(at: clock()) { break resume }
+            // The end queued behind reconcile owns the restore. Disabling
+            // sleep first would make a Quit wait for that command too.
+            if endsRunning > 0 { return await reportSleepDisabledWithoutAClaim() }
             if !state.sleepDisabledByUs {
                 do {
                     try journal { $0.sleepDisabledByUs = true }
@@ -3138,13 +3199,20 @@ final class SessionManager {
                 // the session.
                 session = nil
                 syncScreenAwake()
-                stopTransaction(for: still, thenEnd: .recoveryUnavailable)
+                let reason: EndReason? = if endsRunning > 0 { nil }
+                    else { s.isExpired(at: clock()) ? requestTimerEnd() : .recoveryUnavailable }
+                stopTransaction(for: still, thenEnd: reason)
                 return
             } catch {
                 fail("could not re-apply sleep guard: \(error.localizedDescription); ending session")
-                _ = await performEnd(reason: .recoveryUnavailable)
+                if s.isExpired(at: clock()) { break resume }
+                await endAfterFailedResume()
                 return
             }
+            if s.isExpired(at: clock()) { break resume }
+            // An end queued during that command undoes it. Starting the
+            // services here could queue a floor's end beside it.
+            if endsRunning > 0 { return }
             Log.info("reconcile: session valid until \(iso(s.endsAt))")
             if !state.lowPowerSetByUs, state.displayRestoredUnderLowPower != nil {
                 dropDisplayWrite(reason: "the mode is not ours")
@@ -3178,11 +3246,12 @@ final class SessionManager {
         let savedOutputs = Set(state.savedAudioOutputs.map(\.deviceUID))
         let owesEnd = keptSessionFile != nil ? state.isDirty : state.isDirty(leavingOutAudioOf: savedOutputs)
         if onDisk != nil {
+            // An end requested during the resume is already queued behind it.
+            if session != nil, endsRunning > 0 { return await reportSleepDisabledWithoutAClaim() }
             Log.info("reconcile: session expired, restoring")
-            // The timer ran out while the app was not running. Its end owes
-            // the sleep as in `end`, asked once the lock is free
-            // (`reconcile(ticket:isRetry:)`, or the end its command's exit
-            // runs again).
+            // An already expired file owes sleep too, but it never became
+            // active in this process, so leave queued starts alone.
+            if session != nil { endTicket += 1 }
             oweClosedLidSleep()
             if case .privilegedCommandRunning = await performEnd(reason: .timer) { return }
         } else if owesEnd {
