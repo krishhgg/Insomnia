@@ -106,11 +106,20 @@ final class PrivilegedCommandLockTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: file("ready")), "the command was launched")
     }
 
+    func testPmsetLeftRunningKeepsTheLockThroughACrash() async throws {
+        try await checkLockThroughCrash(disableSleep: false)
+    }
+
+    /// Check the ChildKeepsLock assumption in Tests/RecoveryModel/SleepRecovery.tla.
+    func testPendingDisableKeepsTheLockThroughACrash() async throws {
+        try await checkLockThroughCrash(disableSleep: true)
+    }
+
     /// The case the backstop would otherwise hit: a `sudo pmset` ignores
     /// SIGTERM and is left running, then Insomnia crashes. The lock stays
     /// held by the command, so the backstop cannot take it and run an undo
     /// that the live command would then override, until the command exits.
-    func testPmsetLeftRunningKeepsTheLockThroughACrash() async throws {
+    private func checkLockThroughCrash(disableSleep: Bool) async throws {
         let sudo = try waiter("sudo", ignoreTerm: true)
         let ready = file("ready")
         let runner = CancellableCommand(beforeDeadline: {
@@ -118,18 +127,20 @@ final class PrivilegedCommandLockTests: XCTestCase {
                 try? await Task.sleep(for: .milliseconds(10))
             }
         })
-        let pmset = PmsetSleepGuard(sudo: sudo, pmset: "/usr/bin/pmset", timeout: 0.2, stopGrace: 0.3, runner: runner)
+        let pmsetPath = file("pmset")
+        let pmset = PmsetSleepGuard(sudo: sudo, pmset: pmsetPath, timeout: 0.2, stopGrace: 0.3, runner: runner)
         let handle = try XCTUnwrap(try lock.tryAcquire())
 
         var leftRunning: UnfinishedCommand?
         do {
-            try await RecoveryLock.$held.withValue(handle) { try await pmset.setSleepDisabled(false) }
+            try await RecoveryLock.$held.withValue(handle) { try await pmset.setSleepDisabled(disableSleep) }
             XCTFail("a command that ignores TERM returned")
         } catch let error as CommandStillRunningError {
             leftRunning = error.command
         }
         let command = try XCTUnwrap(leftRunning)
-        XCTAssertEqual(try String(contentsOfFile: file("args"), encoding: .utf8), "-n /usr/bin/pmset -a disablesleep 0")
+        let args = try String(contentsOfFile: file("args"), encoding: .utf8)
+        XCTAssertEqual(args, "-n \(pmsetPath) -a disablesleep \(disableSleep ? 1 : 0)")
 
         handle.release()
 
