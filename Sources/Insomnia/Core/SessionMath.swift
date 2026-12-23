@@ -133,6 +133,66 @@ enum SessionMath {
     static func nextSecondBoundary(after now: Date) -> Date {
         Date(timeIntervalSinceReferenceDate: floor(now.timeIntervalSinceReferenceDate) + 1)
     }
+
+    /// Countdown timer cadence for the current menu bar presentation.
+    ///
+    /// Only Pills with the countdown shown and an open Compact panel display
+    /// seconds. Every other remaining-time state keeps minute-level updates so
+    /// Popover's bar/header and VoiceOver's eye accessibility value stay fresh
+    /// without 1 Hz wakeups.
+    static func countdownCadence(
+        menuBarMode: Config.MenuBarMode,
+        showMenuBarCountdown: Bool,
+        countdownStyle: CountdownStyle,
+        compactPanelOpen: Bool
+    ) -> CountdownCadence {
+        guard countdownStyle == .remaining else { return .none }
+        if (menuBarMode == .pills && showMenuBarCountdown)
+            || (menuBarMode == .compact && compactPanelOpen) {
+            return .second
+        }
+        return .minute
+    }
+
+    /// Next moment after `now` at which `formatRemaining` produces a different
+    /// string for a session ending at `endsAt`, or `nil` when it will not
+    /// change again before expiry (`remaining < 60`, which reads `"<1m"`).
+    ///
+    /// `formatRemaining` floors `endsAt - now` to whole minutes under 24 hours
+    /// and to whole hours at 24 hours or more. Transitions follow remaining
+    /// duration rather than wall-clock `:00`: a fresh 2-hour session (`"2h"`)
+    /// drops to `"1h 59m"` once time moves past the exact minute boundary, so
+    /// an exact boundary steps 1 s; otherwise this schedules just past the next
+    /// floor boundary.
+    static func nextRemainingChange(endsAt: Date, after now: Date) -> Date? {
+        let remaining = endsAt.timeIntervalSince(now)
+        guard remaining.isFinite, remaining >= 60 else { return nil }
+        let totalMinutes = Int(remaining / 60)
+        guard totalMinutes >= 1 else { return nil }
+        let floorBound: TimeInterval = totalMinutes >= 24 * 60
+            ? TimeInterval((totalMinutes / 60) * 3600)
+            : TimeInterval(totalMinutes * 60)
+        let untilBoundary = max(remaining - floorBound, 0)
+        let delay = untilBoundary < 1e-6 ? 1 : untilBoundary + 0.05
+        return now.addingTimeInterval(delay)
+    }
+
+    /// Tolerance for a one-shot remaining-change timer: ~1 s on full minute or
+    /// hour waits, tighter on short rollovers (like the 1 s `2h -> 1h 59m`
+    /// drop) so they land promptly.
+    static func remainingChangeTolerance(for delay: TimeInterval) -> TimeInterval {
+        min(1.0, max(0.05, delay * 0.1))
+    }
+}
+
+/// How often a live or projected countdown timer needs to wake the run loop.
+enum CountdownCadence: Equatable, Sendable {
+    /// No timer: idle, displays asleep, lid closed, or end-time style.
+    case none
+    /// 1 Hz repeating timer aligned to wall-clock seconds.
+    case second
+    /// One-shot timer aligned to the next `formatRemaining` rollover.
+    case minute
 }
 
 /// Shape of the live menu bar countdown.

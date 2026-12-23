@@ -110,6 +110,11 @@ final class SessionManager {
     var config: Config {
         didSet {
             if config.floorInputs != oldValue.floorInputs { floorInputsChanged?() }
+            if config.menuBarMode != oldValue.menuBarMode
+                || config.showMenuBarCountdown != oldValue.showMenuBarCountdown
+                || config.countdownStyle != oldValue.countdownStyle {
+                countdownPresentationChanged()
+            }
         }
     }
     /// Minute-granularity remaining time for the popover ("2h 14m").
@@ -551,9 +556,45 @@ final class SessionManager {
     /// say) leaves it alone. The status item plays its end sound only
     /// when this is `.user`.
     @ObservationIgnored private(set) var lastEndReason: EndReason?
-    /// Whether the 1 Hz redraw is currently on the run loop. Tests assert on
-    /// this to prove an idle session leaves no repeating wakeup behind.
+    /// Whether a countdown redraw timer is currently on the run loop. Tests
+    /// assert on this to prove an idle, paused, sleeping, or end-time session
+    /// leaves no wakeup behind.
     var countdownTimerArmed: Bool { countdownTimer != nil }
+    /// Repeat interval (`1` for 1 Hz, `0` for one-shot minute/hour, `nil` when
+    /// disarmed), fire date, and tolerance of the active countdown timer.
+    var countdownTimerInterval: TimeInterval? { countdownTimer?.timeInterval }
+    var countdownTimerFireDate: Date? { countdownTimer?.fireDate }
+    var countdownTimerTolerance: TimeInterval? { countdownTimer?.tolerance }
+    /// Whether the Compact dropdown panel is currently on screen. While open in
+    /// Compact mode it renders H:MM:SS and needs 1 Hz ticks; once closed,
+    /// cadence drops back to minute-level updates for VoiceOver and the menu.
+    @ObservationIgnored private(set) var compactPanelOpen = false
+    /// Synchronous listeners notified when countdown presentation
+    /// (`menuBarMode`, `showMenuBarCountdown`, `countdownStyle`) or
+    /// `displaysAsleep` changes, so `StatusItemController` updates a pending
+    /// projection and its timer in the same main-actor turn. Each closure
+    /// returns `false` once its owner has been released and is pruned then.
+    @ObservationIgnored private var countdownStateListeners: [@MainActor () -> Bool] = []
+
+    func addCountdownStateListener(_ listener: @escaping @MainActor () -> Bool) {
+        countdownStateListeners.append(listener)
+    }
+
+    private func notifyCountdownStateListeners() {
+        countdownStateListeners.removeAll { !$0() }
+    }
+
+    /// Desired countdown timer cadence for the current session, display, lid,
+    /// style, and Compact panel state.
+    var countdownCadence: CountdownCadence {
+        guard session != nil, !displaysAsleep, !countdownPaused else { return .none }
+        return SessionMath.countdownCadence(
+            menuBarMode: config.menuBarMode,
+            showMenuBarCountdown: config.showMenuBarCountdown,
+            countdownStyle: config.countdownStyle,
+            compactPanelOpen: compactPanelOpen
+        )
+    }
     /// Set by a lid close, cleared by a lid open. A session that becomes
     /// active (start, or reconcile at launch) takes it from the lid as it
     /// reads then: the lid observer reports changes only, so a session that
@@ -3506,10 +3547,10 @@ final class SessionManager {
         Log.info("SleepDisabled reads 0 again; foreign sleep warning cleared")
     }
 
-    // MARK: Countdown (1 Hz redraw)
+    // MARK: Countdown (adaptive redraw)
 
     /// Stop the countdown redraw. The lid observer calls this on lid close,
-    /// which is what keeps a 1 Hz timer from costing battery in the bag.
+    /// which is what keeps a countdown timer from costing battery in the bag.
     func pauseCountdown() {
         countdownPaused = true
         countdownTimer?.invalidate()
@@ -3519,17 +3560,26 @@ final class SessionManager {
     /// Restart the countdown redraw. The lid observer calls this on lid open,
     /// which wakes the displays too, so it does not wait for their wake.
     func resumeCountdown() {
+        let wokeDisplays = displaysAsleep
         countdownPaused = false
-        displaysAsleep = false
+        if wokeDisplays { displaysAsleep = false }
         refreshCountdown()
-        armCountdownTimer()
+        if wokeDisplays { notifyCountdownStateListeners() }
     }
 
     /// Settings calls this when the countdown style changes, so a running
     /// session reads the new one now and gets or loses its tick with it.
     func countdownStyleChanged() {
         refreshCountdown()
-        if !countdownPaused { armCountdownTimer() }
+    }
+
+    /// The Compact dropdown panel opened or closed. Refreshes synchronously
+    /// and re-arms the countdown timer to match the new visibility.
+    func setCompactPanelOpen(_ open: Bool) {
+        guard compactPanelOpen != open else { return }
+        compactPanelOpen = open
+        guard session != nil else { return }
+        refreshCountdown()
     }
 
     /// Every display went to sleep, or the first one woke
@@ -3538,30 +3588,48 @@ final class SessionManager {
     /// at once and restarts it, unless the lid keeps it stopped.
     func displaysAsleepChanged(_ asleep: Bool) {
         // Assigned only on a change, so a repeated report wakes no observer.
-        if displaysAsleep != asleep { displaysAsleep = asleep }
+        let changed = displaysAsleep != asleep
+        if changed { displaysAsleep = asleep }
         if asleep {
-            guard let timer = countdownTimer else { return }
-            timer.invalidate()
-            countdownTimer = nil
-            Log.info("displays asleep: countdown redraw stopped")
+            if let timer = countdownTimer {
+                timer.invalidate()
+                countdownTimer = nil
+                Log.info("displays asleep: countdown redraw stopped")
+            }
         } else if !countdownPaused, session != nil {
             refreshCountdown()
-            armCountdownTimer()
-            // The end time has no redraw to restart.
+            // The end time (or a final <1m minute-cadence window) has no redraw to restart.
             if countdownTimer != nil { Log.info("display awake: countdown redraw restarted") }
         }
+        if changed { notifyCountdownStateListeners() }
     }
 
-    /// Recompute `remainingText` and `countdownText` from the injected clock.
-    /// Each is only assigned when it changes, so observers are not woken every
-    /// second for the minute-granularity text.
+    /// Recompute `remainingText` and `countdownText` from the injected clock,
+    /// and align the countdown timer to the current cadence and next boundary.
+    /// Both formatting and scheduling share one clock reading so crossing a
+    /// minute/hour boundary between reads cannot display the old bucket while
+    /// scheduling a full minute or hour wait.
+    /// Each property is only assigned when it changes, so observers are not
+    /// woken every second for the minute-granularity text.
     func refreshCountdown() {
+        let now = clock()
+        updateCountdownText(at: now)
+        armCountdownTimer(at: now)
+    }
+
+    private func countdownPresentationChanged() {
+        if session != nil { refreshCountdown() }
+        notifyCountdownStateListeners()
+    }
+
+    /// Recompute `remainingText` and `countdownText` at `now` without
+    /// re-creating a running 1 Hz repeating timer.
+    private func updateCountdownText(at now: Date) {
         guard let s = session else {
             remainingText = ""
             countdownText = ""
             return
         }
-        let now = clock()
         let minute = SessionMath.formatRemaining(s.remaining(at: now))
         if remainingText != minute { remainingText = minute }
         let second = SessionMath.countdownText(endsAt: s.endsAt, shape: s.countdownShape, style: config.countdownStyle, now: now)
@@ -3598,7 +3666,6 @@ final class SessionManager {
         scheduleDeadlineTimer(fire: endsAt)
 
         refreshCountdown()
-        if !countdownPaused { armCountdownTimer() }
     }
 
     private func scheduleDeadlineTimer(fire: Date) {
@@ -3629,27 +3696,46 @@ final class SessionManager {
         await end(reason: .timer)
     }
 
-    /// 1 Hz redraw aligned to whole wall-clock seconds so the digits change
-    /// in step with the menu bar clock. `pauseCountdown()` stops it entirely
-    /// while the lid is closed, and `displaysAsleepChanged` while the
-    /// displays sleep.
-    private func armCountdownTimer() {
+    /// Adaptive countdown redraw timer:
+    /// - `.second`: 1 Hz repeating timer aligned to whole wall-clock seconds.
+    /// - `.minute`: one-shot timer aligned to the next `formatRemaining`
+    ///   rollover (minute under 24 h, hour at 24 h+), re-armed when it fires.
+    /// - `.none`: no timer (idle, lid closed, displays asleep, or end-time
+    ///   style).
+    ///
+    /// Timers run on `RunLoop.main`, so delays are scheduled from `Date()`
+    /// while the text reads `clock`.
+    private func armCountdownTimer(at now: Date) {
         countdownTimer?.invalidate()
         countdownTimer = nil
         // Nothing to redraw without a session. Guarding here rather than in
         // `resumeCountdown` covers every caller: a session that ends while the
-        // lid is shut would otherwise leave lid-open arming a 1 Hz timer that
-        // wakes the run loop forever to format an empty string.
-        guard session != nil, !displaysAsleep else { return }
-        // The end time changes only with the session, so it has no tick.
-        guard config.countdownStyle == .remaining else { return }
-        let first = SessionMath.nextSecondBoundary(after: clock())
-        let timer = Timer(fire: first, interval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refreshCountdown() }
+        // lid is shut would otherwise leave lid-open arming a timer that wakes
+        // the run loop forever to format an empty string.
+        guard let s = session else { return }
+        switch countdownCadence {
+        case .none:
+            return
+        case .second:
+            let delay = SessionMath.nextSecondBoundary(after: now).timeIntervalSince(now)
+            let timer = Timer(fire: Date().addingTimeInterval(delay), interval: 1, repeats: true) { [weak self] timer in
+                guard let self else { timer.invalidate(); return }
+                MainActor.assumeIsolated { self.updateCountdownText(at: self.clock()) }
+            }
+            timer.tolerance = 0.1
+            RunLoop.main.add(timer, forMode: .common)
+            countdownTimer = timer
+        case .minute:
+            guard let nextFire = SessionMath.nextRemainingChange(endsAt: s.endsAt, after: now) else { return }
+            let delay = max(nextFire.timeIntervalSince(now), 0.05)
+            let timer = Timer(fire: Date().addingTimeInterval(delay), interval: 0, repeats: false) { [weak self] timer in
+                guard let self else { timer.invalidate(); return }
+                MainActor.assumeIsolated { self.refreshCountdown() }
+            }
+            timer.tolerance = SessionMath.remainingChangeTolerance(for: delay)
+            RunLoop.main.add(timer, forMode: .common)
+            countdownTimer = timer
         }
-        timer.tolerance = 0.1
-        RunLoop.main.add(timer, forMode: .common)
-        countdownTimer = timer
     }
 
     private func stopTimers() {
