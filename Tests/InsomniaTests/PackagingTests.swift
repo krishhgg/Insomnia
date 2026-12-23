@@ -400,11 +400,12 @@ final class PackagingTests: XCTestCase {
     /// A private copy of build-app.sh whose `swift` is a fake that reports a
     /// prepared binary directory (a copy of /usr/bin/true, so the real
     /// codesign can sign the result) and whose `codesign` is either the real
-    /// tool or a recorder. Its `rm`, `mkdir`, `cp` and `chmod` record each
-    /// call and then run the real tool. ROOT is a scratch checkout with the
-    /// real Info.plist, icon and backstop.sh copied in. The fake's `build`
-    /// exits with the status in `swiftBuildStatus` (0 when there is none),
-    /// and `-print-target-info` reports `fakeToolchainLib` as its resources.
+    /// tool or a recorder. Its `rm`, `mkdir`, `cp`, `chmod`, `od` and `strip`
+    /// record each call and then run the real tool. ROOT is a scratch checkout
+    /// with the real Info.plist, icon and backstop.sh copied in. The fake's
+    /// `build` exits with the status in `swiftBuildStatus` (0 when there is
+    /// none), and `-print-target-info` reports `fakeToolchainLib` as its
+    /// resources.
     private func patchedBuildApp(recordingCodesign: Bool) throws -> (script: URL, calls: URL) {
         let fm = FileManager.default
         let checkout = scratch.appendingPathComponent("checkout", isDirectory: true)
@@ -447,7 +448,10 @@ final class PackagingTests: XCTestCase {
             : URL(fileURLWithPath: "/usr/bin/codesign")
 
         var tools = ["SWIFT": swift.path, "CODESIGN": codesign.path]
-        for (name, real) in ["RM": "/bin/rm", "MKDIR": "/bin/mkdir", "CP": "/bin/cp", "CHMOD": "/bin/chmod"] {
+        for (name, real) in [
+            "RM": "/bin/rm", "MKDIR": "/bin/mkdir", "CP": "/bin/cp", "CHMOD": "/bin/chmod",
+            "OD": "/usr/bin/od", "STRIP": "/usr/bin/strip",
+        ] {
             tools[name] = try fake("recorded-\(name.lowercased())", """
             printf '\(name.lowercased()) %s\\n' "$*" >> "\(calls.path)"
             exec \(real) "$@"
@@ -555,16 +559,17 @@ final class PackagingTests: XCTestCase {
         }
     }
 
-    /// Every file build-app.sh removes, creates or copies goes through its
-    /// fixed-path tools: `rm`, `mkdir`, `cp` and `chmod` placed first on
-    /// PATH are never run, and the recorded tools are.
+    /// Every file build-app.sh removes, creates, copies, inspects or strips
+    /// goes through its fixed-path tools: `rm`, `mkdir`, `cp`, `chmod`, `od`
+    /// and `strip` placed first on PATH are never run, and the recorded tools
+    /// are.
     func testBuildAppRemovesCreatesAndCopiesOnlyThroughItsFixedPathTools() throws {
         let (script, calls) = try patchedBuildApp(recordingCodesign: true)
         let out = scratch.appendingPathComponent("out", isDirectory: true)
         let app = out.appendingPathComponent("Insomnia.app").path
         let shadow = scratch.appendingPathComponent("shadow", isDirectory: true)
         try FileManager.default.createDirectory(at: shadow, withIntermediateDirectories: true)
-        for name in ["rm", "mkdir", "cp", "chmod"] {
+        for name in ["rm", "mkdir", "cp", "chmod", "od", "strip"] {
             let url = shadow.appendingPathComponent(name)
             try TestScripts.write("#!/bin/bash\nprintf 'PATH \(name) %s\\n' \"$*\" >> \"\(calls.path)\"\nexit 1\n", to: url)
         }
@@ -586,7 +591,11 @@ final class PackagingTests: XCTestCase {
         ] {
             XCTAssertTrue(recorded.contains(call), "\(call) not in \(recorded)")
         }
-        XCTAssertTrue(recorded.contains { $0.hasPrefix("cp ") && $0.hasSuffix(" \(app)/Contents/MacOS/Insomnia") }, "\(recorded)")
+        let copyIndex = try XCTUnwrap(recorded.firstIndex { $0.hasPrefix("cp ") && $0.hasSuffix(" \(app)/Contents/MacOS/Insomnia") }, "\(recorded)")
+        let stripIndex = try XCTUnwrap(recorded.firstIndex(of: "strip -x \(app)/Contents/MacOS/Insomnia"), "\(recorded)")
+        let signIndex = try XCTUnwrap(recorded.firstIndex(of: "codesign --force --sign - \(app)"), "\(recorded)")
+        XCTAssertLessThan(copyIndex, stripIndex, "strip must run after copying the executable: \(recorded)")
+        XCTAssertLessThan(stripIndex, signIndex, "strip must run before codesign: \(recorded)")
     }
 
     func testBuildAppNeedsAnOutputDirectory() throws {

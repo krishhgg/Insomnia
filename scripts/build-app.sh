@@ -19,6 +19,8 @@ set -euo pipefail
 SWIFT=/usr/bin/swift
 CODESIGN=/usr/bin/codesign
 PLUTIL=/usr/bin/plutil
+STRIP=/usr/bin/strip
+OD=/usr/bin/od
 RM=/bin/rm
 MKDIR=/bin/mkdir
 CP=/bin/cp
@@ -120,6 +122,16 @@ step "Assembling $APP"
 "$RM" -rf "$APP"
 "$MKDIR" -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 "$CP" "$BIN" "$APP/Contents/MacOS/Insomnia"
+# Strip local symbols from the staged Mach-O copy only, leaving the build
+# directory's binary unstripped for local debugging. Skip non-Mach-O test
+# stubs (such as the #!/bin/bash script RecoveryScriptTests stages) so real
+# strip failures on Mach-O binaries still stop the build.
+binary_magic="$(LC_ALL=C "$OD" -An -tx1 -N4 -- "$APP/Contents/MacOS/Insomnia")"
+case "${binary_magic//[[:space:]]/}" in
+  cffaedfe|feedfacf|cefaedfe|feedface|cafebabe|bebafeca|cafebabf|bfbafeca)
+    "$STRIP" -x "$APP/Contents/MacOS/Insomnia"
+    ;;
+esac
 "$CP" "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
 "$CP" "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 # backstop.sh goes into the bundle before it is signed, so the signature's
