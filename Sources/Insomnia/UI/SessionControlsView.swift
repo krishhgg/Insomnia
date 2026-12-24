@@ -79,6 +79,8 @@ struct SessionRunningControls: View {
     /// Pills keeps its existing confirmed-session requirement.
     var endIsEnabled: Bool? = nil
     var usesNativePointer = false
+    /// See `HoldToEndButton.endsOnClick`.
+    var endsOnClick = false
     var foreground: Color = .primary
     /// Handed to the end ring, which reads them when it closes; tests
     /// replace them. See `HoldToEndButton`.
@@ -119,6 +121,7 @@ struct SessionRunningControls: View {
             HoldToEndButton(
                 reduceMotion: reduceMotion, foreground: foreground,
                 isEnabled: endIsEnabled ?? (isEnabled && !isStarting),
+                endsOnClick: endsOnClick,
                 usesNativePointer: usesNativePointer, action: onHoldEnd,
                 isPressed: isPressed, pointer: pointer
             )

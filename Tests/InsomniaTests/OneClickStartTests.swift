@@ -621,4 +621,63 @@ final class OneClickStartTests: XCTestCase {
             rig.tearDown()
         }
     }
+
+    // MARK: The eye as an on and off button
+
+    @MainActor
+    func testWithEyeEndClicksStartAndStopInPillsAndCompact() async {
+        for mode in [Config.MenuBarMode.pills, .compact] {
+            let rig = Rig(mode)
+            defer { rig.h.home.destroy() }
+            rig.manager.config.eyeEndsSession = true
+            rig.controller.toggleGap = 0
+            for _ in 0..<2 {
+                rig.click()
+                await rig.controller.sessionRequest?.value
+                XCTAssertTrue(rig.manager.isActive, "\(mode)")
+                rig.click()
+                await rig.controller.sessionRequest?.value
+                XCTAssertFalse(rig.manager.isActive, "\(mode)")
+                XCTAssertEqual(rig.model.phase, .idle)
+            }
+        }
+    }
+
+    @MainActor
+    func testTheSecondClickOfADoubleClickDoesNotStopWhatTheFirstStarted() async {
+        let rig = Rig()
+        defer { rig.h.home.destroy() }
+        rig.manager.config.eyeEndsSession = true
+        rig.click()
+        rig.click()
+        await rig.controller.sessionRequest?.value
+        XCTAssertTrue(rig.manager.isActive)
+    }
+
+    @MainActor
+    func testAClickWhileStartingCancelsTheStart() async {
+        let rig = Rig()
+        defer { rig.h.home.destroy() }
+        rig.manager.config.eyeEndsSession = true
+        rig.controller.toggleGap = 0
+        rig.click()
+        XCTAssertEqual(rig.model.phase, .starting)
+        rig.click()
+        await rig.controller.sessionRequest?.value
+        XCTAssertFalse(rig.manager.isActive)
+        XCTAssertEqual(rig.model.phase, .idle)
+    }
+
+    @MainActor
+    func testOptionClickStillOpensTheFieldsToAddTime() async {
+        let rig = Rig()
+        defer { rig.h.home.destroy() }
+        rig.manager.config.eyeEndsSession = true
+        rig.controller.toggleGap = 0
+        rig.click()
+        await rig.controller.sessionRequest?.value
+        rig.click(modifiers: .option)
+        XCTAssertTrue(rig.manager.isActive)
+        XCTAssertEqual(rig.model.phase, .entering(.extend))
+    }
 }

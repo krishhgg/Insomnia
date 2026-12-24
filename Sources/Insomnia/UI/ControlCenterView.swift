@@ -53,11 +53,25 @@ final class DesktopNetworkState {
     deinit { monitor.cancel() }
 }
 
-private enum DesktopStyle {
-    static let accent = Color(red: 0.43, green: 0.34, blue: 0.83)
-    static let green = Color(red: 0.17, green: 0.62, blue: 0.45)
-    static let surface = Color(nsColor: .controlBackgroundColor)
-    static let background = Color(nsColor: .windowBackgroundColor)
+/// The window's colours. In dark mode the background is a deep violet-black,
+/// the cards sit lighter on it, and the accents are lifted so small text
+/// stays readable.
+enum DesktopStyle {
+    static let windowBackground = adaptive(light: .windowBackgroundColor, dark: rgb(0.075, 0.070, 0.105))
+    static let background = Color(nsColor: windowBackground)
+    static let surface = Color(nsColor: adaptive(light: .controlBackgroundColor, dark: rgb(0.130, 0.122, 0.175)))
+    static let sidebar = Color(nsColor: adaptive(light: rgb(0.43, 0.34, 0.83, 0.025), dark: rgb(0.62, 0.53, 1.0, 0.045)))
+    static let outline = Color(nsColor: adaptive(light: rgb(0, 0, 0, 0.04), dark: rgb(1, 1, 1, 0.08)))
+    static let accent = Color(nsColor: adaptive(light: rgb(0.43, 0.34, 0.83), dark: rgb(0.70, 0.63, 1.0)))
+    static let green = Color(nsColor: adaptive(light: rgb(0.17, 0.62, 0.45), dark: rgb(0.36, 0.84, 0.63)))
+
+    private static func rgb(_ red: CGFloat, _ green: CGFloat, _ blue: CGFloat, _ alpha: CGFloat = 1) -> NSColor {
+        NSColor(srgbRed: red, green: green, blue: blue, alpha: alpha)
+    }
+
+    private static func adaptive(light: NSColor, dark: NSColor) -> NSColor {
+        NSColor(name: nil) { $0.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light }
+    }
 }
 
 struct ControlCenterView: View {
@@ -68,7 +82,7 @@ struct ControlCenterView: View {
     let loginItem: LoginItem
     let releases: ReleaseChecker
 
-    @State private var page: ControlPage = .overview
+    @State var page: ControlPage = .overview
     @State private var duration = "4h"
     @State private var didLoad = false
     @State private var busy = false
@@ -104,6 +118,7 @@ struct ControlCenterView: View {
                                  locationPermission: locationPermission,
                                  loginItem: loginItem, releases: releases, page: page)
                         .id(page)
+                        .scrollContentBackground(.hidden)
                         .padding(.horizontal, 12)
                 }
             }
@@ -165,6 +180,12 @@ struct ControlCenterView: View {
                 }.buttonStyle(.plain).padding(.bottom, 4)
             }
             Spacer(minLength: 24)
+            Picker("Appearance", selection: manager.binding(\.appearance)) {
+                ForEach(Config.Appearance.allCases, id: \.self) { choice in
+                    Image(systemName: choice.symbol).help(choice.title).accessibilityLabel(choice.title).tag(choice)
+                }
+            }
+            .pickerStyle(.segmented).labelsHidden().padding(.bottom, 12)
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 7) {
                     Circle().fill(manager.isActive ? DesktopStyle.green : Color.secondary).frame(width: 6, height: 6)
@@ -182,7 +203,7 @@ struct ControlCenterView: View {
         }
         .padding(.horizontal, 18).padding(.top, 55).padding(.bottom, 22)
         .frame(width: 220)
-        .background(DesktopStyle.accent.opacity(0.025))
+        .background(DesktopStyle.sidebar)
     }
 
     private var header: some View {
@@ -306,7 +327,7 @@ struct ControlCenterView: View {
             Text(detail).font(.system(size: 10)).foregroundStyle(.secondary)
         }.padding(17).frame(maxWidth: .infinity, alignment: .leading)
             .background(DesktopStyle.surface, in: RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.primary.opacity(0.04), lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(DesktopStyle.outline, lineWidth: 1))
     }
 
     private var lidSummary: some View {
@@ -324,6 +345,7 @@ struct ControlCenterView: View {
                             manager.config.freezeList.isEmpty ? "Off" : "\(manager.config.freezeList.count) selected")
             }
         }.padding(20).background(DesktopStyle.surface, in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(DesktopStyle.outline, lineWidth: 1))
     }
 
     private func summary(_ icon: String, title: String, value: String) -> some View {

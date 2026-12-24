@@ -130,14 +130,17 @@ recovery; newly written journals use `frozenProcesses`.
   the eye still opens an extension.
 - Session start: write session + state to disk, arm the launchd backstop, and
   only then run `sudo pmset -a disablesleep 1`. A session never starts unless
-  the backstop is armed. If pmset fails, or `pmset -g` no longer reads
-  SleepDisabled 1 five seconds after pmset exits 0 (another process, such as
-  a keep-awake daemon, can set it back to 0), delete the session file and
-  surface the error. The
+  the backstop is armed. `pmset -g` is read as soon as pmset exits 0, for up
+  to half a second until it reads SleepDisabled 1. If pmset fails or the bit
+  never reads 1, delete the session file and surface the error. The start
+  does not wait to see whether another process, such as a keep-awake daemon,
+  sets the bit back to 0: the sleep check below runs 5 s after a start for
+  that, and sets it again or warns. A session resumed at launch still waits
+  the 5 s. The
   journal and backstop always exist before sleep is disabled.
 - Sleep check during a session (`SessionManager.checkSleepHeld`, in every
-  style): `pmset -g` is read every 30 s, on the same timer as the
-  brightness sample, and when the popover opens. The read takes no lock.
+  style): `pmset -g` is read 5 s after a start and then every 30 s, on the same
+  timer as the brightness sample, and when the popover opens. The read takes no lock.
   When SleepDisabled reads 0 while the session holds sleep and nothing is
   ending it, the app takes the session lock, reads the journal from disk
   and the bit again, checks once more that nothing is ending the session,
@@ -1363,6 +1366,19 @@ older build is tightened when the app reads it:
   picker, with one line on what a click does with the switch on and off in
   the chosen style. With Minimal chosen the row is greyed out and its line
   says the switch does nothing there (section 11, One-click start).
+- end a session with one click (`oneClickEnd`), default on. The end ring in
+  Pills, Compact and Popover ends the session on a click; dragging off it
+  before letting go cancels. Off, the ring must be held for 0.6 s, as
+  section 11 describes. Minimal always needs the hold.
+- end a session by clicking the eye (`eyeEndsSession`), default off, in Pills
+  and Compact. With `oneClickStart` the eye is then an on and off button. A
+  click during a pending start cancels it, a second click within 0.35 s is
+  ignored, Option-click opens the fields to add time, and Pills shows no ring.
+- keyboard shortcut (`globalShortcut`), default on: Control-Option-Command-I
+  starts the default length or ends the session from any app.
+- appearance (`appearance`): System, Light or Dark, default System, for the
+  Dock window and its sheets. The menu bar item always follows the menu bar.
+  A value this build does not know reads as System.
 - keep the screen on and unlocked on/off (default off; section 2)
 - play a sound when you start or end a session (`sessionSounds`), default
   off, also for a config.json without the key. Off, Insomnia generates,
@@ -1794,9 +1810,9 @@ panel do not). The popover's spacing, hover and status values live in
 
 **Popover motion and feel.**
 
-- The eye's blink is a slower spring (response 0.95, damping fraction 0.9
-  opening; 0.8 / 0.95 closing) so the lid lift and the lash hand-over are
-  seen; the pupil scales in from 0.6 on its own bouncier spring 0.2 s later
+- The eye's blink is a slower spring (response 0.5, damping fraction 0.9
+  opening; 0.4 / 0.95 closing) so the lid lift and the lash hand-over are
+  seen; the pupil scales in from 0.6 on its own bouncier spring 0.08 s later
   and eases out to 0.6 on close, clipped to the lens.
 - The fields shake on a rejected value with the snappy spring
   (`.spring(response: 0.25, dampingFraction: 0.6)`).
@@ -1823,9 +1839,12 @@ panel do not). The popover's spacing, hover and status values live in
 **Running state.** On Enter the pills collapse and morph into a compact
 second-resolution countdown next to the icon (or the end time, when Settings
 asks for it). Clicking the cup or countdown opens inline duration entry for an
-extension. Hold the end control to end the session. The right-click menu
-contains status lines (lid, watts, Wi-Fi, frozen apps, Docker), browser
-relaunch actions, End session while running, Settings, and Quit. End session
+extension. Click the end control to end the session, or hold it with
+`oneClickEnd` off. The right-click menu contains warnings and browser
+relaunch actions, then Start, Keep awake for and Keep awake until, or End
+session, Add time and Keep awake until while running, then a Status submenu
+(lid, watts, Wi-Fi, frozen apps, Docker), an Options submenu with the common
+switches, Settings, and Quit. End session
 uses the same journaled restoration as the hold control; it leaves the app
 open. Wi-Fi occupies its own status row below the lid, power and battery row.
 The right-click menu anchors to the same persistent status button in every mode
@@ -1884,9 +1903,9 @@ Battery watts are read from `AppleSmartBattery` (`InstantAmperage` ×
   owns the bar and the click does nothing until the manager answers.
   Transitions carry their own animation,
   so they run whatever transaction the layout change lands in.
-- The eye's blink is a slower spring (response 0.95, damping fraction 0.9
-  opening; 0.8 / 0.95 closing) so the lid lift and the lash hand-over are
-  seen; the pupil scales in from 0.6 on its own bouncier spring 0.2 s later
+- The eye's blink is a slower spring (response 0.5, damping fraction 0.9
+  opening; 0.4 / 0.95 closing) so the lid lift and the lash hand-over are
+  seen; the pupil scales in from 0.6 on its own bouncier spring 0.08 s later
   and eases out to 0.6 on close, clipped to the lens.
 - Typing activates Insomnia and its key panel; closing the pills returns
   focus to the previous app if Insomnia still owns it. Switching to another

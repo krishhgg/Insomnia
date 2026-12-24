@@ -1476,7 +1476,7 @@ final class SessionManager {
         }
 
         do {
-            try await sleepGuard.setSleepDisabled(true)
+            try await sleepGuard.disableSleepForStart()
         } catch let still as CommandStillRunningError {
             // Whether the setting was applied is unknown and no second pmset
             // may run beside this one. session.json and the journal stay as
@@ -3347,9 +3347,10 @@ final class SessionManager {
     }
 
     /// The live check behind a running session. A start reads SleepDisabled
-    /// back once, `PmsetSleepGuard.settle` after setting it; powerd or
-    /// another tool can still set it back to 0 later, and a closed lid then
-    /// sleeps the Mac. Run every 30 s during a session (`AppServices`) and
+    /// back at once and does not wait; powerd or another tool can still set
+    /// it back to 0 later, and a closed lid then sleeps the Mac. Run
+    /// `PmsetSleepGuard.settle` after a start, then every 30 s during a
+    /// session (`AppServices`), and
     /// on popover open. The read takes no lock, so it never waits behind a
     /// start or an end; only a 0 takes the transaction, which reads again
     /// under the lock and sets the bit again. A set that holds is logged

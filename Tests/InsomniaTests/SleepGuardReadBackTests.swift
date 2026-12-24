@@ -97,6 +97,29 @@ final class SleepGuardReadBackTests: XCTestCase {
         XCTAssertEqual(try calls(), expectedCalls)
     }
 
+    /// A start reads the bit back at once and does not wait for the settle.
+    func testAStartDoesNotWait() async throws {
+        let sleepGuard = try fakeGuard(afterSettle: sleepDisabled("0"))
+        let lock = RecoveryLock(url: dir.appendingPathComponent(".recovery.lock"))
+        let handle = try XCTUnwrap(try lock.tryAcquire())
+        defer { handle.release() }
+        try await RecoveryLock.$held.withValue(handle) { try await sleepGuard.disableSleepForStart() }
+        XCTAssertEqual(try calls(), ["sudo -n \(file("pmset")) -a disablesleep 1", "pmset -g"])
+    }
+
+    /// pmset exits 0 but the bit never reads 1: the start fails.
+    func testAStartThatDoesNotTakeThrows() async throws {
+        let sleepGuard = try fakeGuard(afterSettle: sleepDisabled("0"))
+        FileManager.default.createFile(atPath: file("settled"), contents: nil)
+        let lock = RecoveryLock(url: dir.appendingPathComponent(".recovery.lock"))
+        let handle = try XCTUnwrap(try lock.tryAcquire())
+        defer { handle.release() }
+        do {
+            try await RecoveryLock.$held.withValue(handle) { try await sleepGuard.disableSleepForStart() }
+            XCTFail("a start that did not take returned")
+        } catch is SleepDisableRevertedError {}
+    }
+
     func testDisableThatHoldsReturnsAfterReadingItBack() async throws {
         let sleepGuard = try fakeGuard(afterSettle: sleepDisabled("1"))
         try await disableSleep(sleepGuard)

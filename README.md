@@ -105,11 +105,24 @@ file and explains how upgrades replace them.
 1. **Start.** Click the eye in the menu bar, enter days, hours and minutes,
    and press Enter.
 2. **Add time.** Click the eye or the countdown during a session.
-3. **End early.** Press and hold the end control next to the countdown, or
-   right-click the menu bar item and choose **End session**.
+3. **End early.** Click the ✕ next to the countdown, or right-click the menu
+   bar item and choose **End session**. Drag away before letting go to change
+   your mind. To need a 0.6 s hold instead, turn off "End a session with one
+   click" in Settings > General.
    To show only the eye, turn off "Show the countdown in the menu bar" in
    Settings. The eye opens while a session runs and closes when it ends,
    and the right-click menu also shows the time left.
+   **From the right-click menu** you can also start any of your lengths, add
+   time, or keep the Mac awake until a clock time. **Options** there
+   switches the common settings without opening the window.
+   To make the eye a plain on and off button, turn on "Start a session with
+   one click" and "End a session by clicking the eye". Option-click it, or
+   click the countdown, to add time.
+   **Dark mode**: pick System, Light or Dark at the bottom of the window's
+   sidebar, in Settings > General, or under **Options** in the menu.
+   **⌃⌥⌘I** starts the default length, or ends the session, from any app.
+   The "5 minutes left" reminder has buttons that add 30 minutes, 1 hour or
+   2 hours.
 4. **Settings and status.** Right-click the eye. Quit asks Insomnia to undo
    the session first, and it refuses while a change is still waiting to be
    undone. Saved audio for an output that isn't connected doesn't hold it up.
@@ -124,7 +137,7 @@ file and explains how upgrades replace them.
    the minute (or the end time). Any click on it, left or right, opens a
    popover with time buttons, Custom fields for days, hours and minutes,
    the status, Settings and Quit. While a session runs it also has the
-   ring you hold to end it. Popover style has no right-click menu, since
+   ring that ends it. Popover style has no right-click menu, since
    the popover shows the same things.
 6. **One click.** Turn on "Start a session with one click" in Settings >
    General, under the Menu bar picker. Then, in Pills, Compact and Popover,

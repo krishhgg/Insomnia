@@ -1,6 +1,6 @@
-# Insomnia Desktop 0.1.1
+# Insomnia Desktop 0.2.0
 
-A native desktop edition of [krishhgg/Insomnia](https://github.com/krishhgg/Insomnia), based on upstream commit `b5f7cf08ad9072a666c21192d7c980b7d7ef19d4`. This package contains the exact app binary installed and checked on the development laptop, plus a portable installer. MIT licensed; see LICENSE.
+A native desktop edition of [krishhgg/Insomnia](https://github.com/krishhgg/Insomnia), based on upstream 0.2.0 (commit `3f474ff22e25d32d1789b0d23784551a225d5040`). A package built from this folder contains the app binary and a portable installer. MIT licensed; see LICENSE.
 
 ## Install on another Mac
 
@@ -23,6 +23,6 @@ Fresh settings match the desktop setup: app freezing off, mute on lid close, Low
 
 Overview starts, extends and ends timed awake sessions, with live battery, lid and network-route status. The sidebar groups Lid & audio, Protected apps, Battery & power, Network and General settings. Settings save automatically; failed saves are shown with a retry control. Closing the window leaves Insomnia running. Quit requests recovery before exit.
 
-Upstream's experimental status applies. The release build, signature and UI checks for start, extend, end, power-flag restoration and settings persistence passed on macOS 27.0.1. Physical lid-close behavior and unattended operation were not tested. The automated Swift tests could not run because the installed Command Line Tools lack XCTest. On macOS 27, upstream's version guard disables automatic display darkening; use the brightness controls manually. Keep the Mac on a ventilated desk. An available network route does not guarantee internet, VPN connectivity or AI completion.
+Upstream's experimental status applies. The release build, signature and UI checks for start, extend, end, power-flag restoration and settings persistence passed on macOS 27.0.1. Physical lid-close behavior and unattended operation were not tested. On macOS 27, upstream's version guard disables automatic display darkening; use the brightness controls manually. Keep the Mac on a ventilated desk. An available network route does not guarantee internet, VPN connectivity or AI completion.
 
 To uninstall, run `./uninstall.sh` in this folder. It checks recovery before removing the app, agent and power rule. See the upstream README for recovery limits.

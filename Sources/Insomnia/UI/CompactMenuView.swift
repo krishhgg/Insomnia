@@ -134,6 +134,7 @@ struct CompactMenuView: View {
                             isEnabled: model.isPresented && !isWaiting,
                             endIsEnabled: model.isPresented && model.endIsEnabled,
                             usesNativePointer: true,
+                            endsOnClick: manager.config.oneClickEnd,
                             foreground: .primary,
                             onTapCountdown: { model.beginEditing(defaultField: manager.config.defaultFocusField) },
                             onHoldEnd: onEnd

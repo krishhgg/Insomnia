@@ -90,6 +90,7 @@ final class AppServices {
     private var relaunchCount = 0
     private var newestRelaunch: [String: Int] = [:]
     private var sampleTimer: (any DispatchSourceTimer)?
+    private var firstSleepCheck: Task<Void, Never>?
     private var postOpenSampleTask: Task<Void, Never>?
     /// The state of the last lid event, from the hinge or the simulation
     /// trigger, run or refused. `status.lidClosed` is no stand-in for it:
@@ -166,6 +167,13 @@ final class AppServices {
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + Self.sampleInterval, repeating: Self.sampleInterval, leeway: Self.sampleLeeway)
         // The same tick checks that sleep is still off (`checkSleepHeld`).
+        // A start did not wait to see whether another tool puts it back, so
+        // the first check comes sooner.
+        firstSleepCheck = Task { [weak manager] in
+            try? await Task.sleep(for: .seconds(PmsetSleepGuard.settle))
+            guard !Task.isCancelled else { return }
+            await manager?.checkSleepHeld()
+        }
         timer.setEventHandler { [weak self] in
             Task { @MainActor in
                 self?.sampleBrightnessIfLidOpen()
@@ -209,6 +217,8 @@ final class AppServices {
         stopLidSimulation()
         power.stop()
         power.onChange = nil
+        firstSleepCheck?.cancel()
+        firstSleepCheck = nil
         sampleTimer?.cancel()
         sampleTimer = nil
         postOpenSampleTask?.cancel()

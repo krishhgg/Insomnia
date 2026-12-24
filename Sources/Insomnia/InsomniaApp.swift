@@ -87,7 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Log.error("could not save config after the launch at login check: \(error.localizedDescription)")
             }
         }
-        let window = ControlWindow { [manager, status, secrets, locationPermission, loginItem, releases] in
+        let window = ControlWindow(manager: manager) { [manager, status, secrets, locationPermission, loginItem, releases] in
             ControlCenterView(
                 manager: manager,
                 status: status,
@@ -105,6 +105,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             secrets: secrets,
             playSessionSound: { SessionSounds.shared.play($0) }
         )
+        ForegroundNotifications.onAddTime = { [weak self] in self?.statusItem?.addTime($0) }
         displaySleep = DisplaySleepObserver { [manager] asleep in manager.displaysAsleepChanged(asleep) }
         timeChange = TimeChangeObserver { [manager] in manager.refreshCountdown() }
         sessionCommands.onRequest = { [manager] request in
