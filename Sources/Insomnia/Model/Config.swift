@@ -37,6 +37,22 @@ struct Config: Codable, Equatable, Sendable {
     /// controls. Minimal adds the default length on every click, so it
     /// ignores this. Off by default, and for a config.json without the key.
     var oneClickStart: Bool = false
+    /// A click on the end ring ends the session. Off: only a completed hold
+    /// does. Minimal has no ring of its own to click, so it keeps the hold.
+    var oneClickEnd: Bool = true
+    /// In Pills and Compact a click on the eye ends the session, which
+    /// makes the eye an on and off button together with `oneClickStart`.
+    /// The countdown stays the place to add time.
+    var eyeEndsSession: Bool = false
+    /// `GlobalShortcut` starts the default length or ends the session.
+    var globalShortcut: Bool = true
+    /// How the Insomnia window looks. The menu bar item always follows the
+    /// menu bar, which is light or dark with the wallpaper.
+    var appearance: Appearance = .system
+
+    enum Appearance: String, Codable, CaseIterable, Sendable {
+        case system, light, dark
+    }
 
     // Session
     /// Preset durations in seconds, the choices for the default session
@@ -222,6 +238,11 @@ struct Config: Codable, Equatable, Sendable {
             menuBarMode = try legacy.decodeIfPresent(Bool.self, forKey: .compactMode) == true ? .compact : .pills
         }
         oneClickStart = try c.decodeIfPresent(Bool.self, forKey: .oneClickStart) ?? d.oneClickStart
+        oneClickEnd = try c.decodeIfPresent(Bool.self, forKey: .oneClickEnd) ?? d.oneClickEnd
+        eyeEndsSession = try c.decodeIfPresent(Bool.self, forKey: .eyeEndsSession) ?? d.eyeEndsSession
+        globalShortcut = try c.decodeIfPresent(Bool.self, forKey: .globalShortcut) ?? d.globalShortcut
+        // One this build does not know reads as following the Mac.
+        appearance = (try? c.decodeIfPresent(Appearance.self, forKey: .appearance)) ?? d.appearance
         presets = try c.decodeIfPresent([TimeInterval].self, forKey: .presets) ?? d.presets
         defaultPreset = try c.decodeIfPresent(TimeInterval.self, forKey: .defaultPreset) ?? d.defaultPreset
         // A value this build does not know falls back to hours; it must not

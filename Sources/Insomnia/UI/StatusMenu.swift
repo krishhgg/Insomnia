@@ -74,8 +74,10 @@ enum StatusMenu {
 
     /// The time-left line, from the session's minute-granularity text
     /// ("2h 14m").
+    static let remainingPrefix = "Time left: "
+
     static func remainingLine(_ remaining: String) -> String {
-        "Time left: \(remaining)"
+        "\(remainingPrefix)\(remaining)"
     }
 
     /// Disabled status lines, a separator, then session and app actions. Empty

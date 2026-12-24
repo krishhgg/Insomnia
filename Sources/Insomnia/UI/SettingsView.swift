@@ -62,6 +62,8 @@ struct SettingsView: View {
     let loginItem: LoginItem
     /// The "Check for updates" button's one request and its report.
     let releases: ReleaseChecker
+    /// The one section to show, for a page of the Dock window; nil shows all.
+    var page: ControlPage?
 
     @State private var editingApps = false
     @State private var editingHotspot = false
@@ -70,17 +72,18 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            lidSection
-            agentSection
-            powerSection
-            networkSection
-            appSection
+            if page == nil || page == .lid { lidSection }
+            if page == nil || page == .apps { agentSection }
+            if page == nil || page == .battery { powerSection }
+            if page == nil || page == .network { networkSection }
+            if page == nil || page == .general { appSection }
         }
         .formStyle(.grouped)
         // One width, so a long notice wraps instead of widening the window.
         // No height: on a screen shorter than the form, SettingsWindow's
         // window fits the screen and the form scrolls.
-        .frame(width: 490)
+        // A page of the Dock window fills it instead.
+        .frame(minWidth: page == nil ? 490 : nil, maxWidth: page == nil ? 490 : .infinity)
         // The user may have approved or removed the login item in System
         // Settings since launch (LoginItem also re-reads whenever the app
         // becomes active, for a window left open).
@@ -253,6 +256,10 @@ struct SettingsView: View {
 
     private var appSection: some View {
         Section("General") {
+            Picker("Appearance", selection: manager.binding(\.appearance)) {
+                ForEach(Config.Appearance.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            .help("How this window looks. System follows your Mac.")
             Picker(selection: manager.binding(\.menuBarMode)) {
                 ForEach(Config.MenuBarMode.allCases, id: \.self) { style in
                     Text(Self.styleName(style)).tag(style)
@@ -266,6 +273,21 @@ struct SettingsView: View {
                 Text(Self.oneClickDescription(manager.config.menuBarMode))
             }
             .disabled(manager.config.menuBarMode == .minimal)
+            Toggle(isOn: manager.binding(\.oneClickEnd)) {
+                Text("End a session with one click")
+                Text("On: a click on the \u{2715} ring ends it, and dragging away first cancels. Off: hold the ring until it closes.")
+            }
+            .disabled(manager.config.menuBarMode == .minimal)
+            if manager.config.menuBarMode == .pills || manager.config.menuBarMode == .compact {
+                Toggle(isOn: manager.binding(\.eyeEndsSession)) {
+                    Text("End a session by clicking the eye")
+                    Text("The eye turns a session off. Option-click it, or click the countdown, to add time.")
+                }
+            }
+            Toggle(isOn: manager.binding(\.globalShortcut)) {
+                Text("Keyboard shortcut \(GlobalShortcut.label)")
+                Text("From any app: starts the default length, or ends the running session.")
+            }
             if manager.config.menuBarMode == .minimal {
                 // Every Minimal click adds this length, so any length can be
                 // typed, not only a preset.
@@ -301,7 +323,7 @@ struct SettingsView: View {
             .onChange(of: manager.config.countdownStyle) { manager.countdownStyleChanged() }
             Toggle(isOn: manager.binding(\.showMenuBarCountdown)) {
                 Text("Show the countdown in the menu bar")
-                Text("Off: the eye alone shows a session, open while one runs and closed when none does. Right-click it for the time left and End session; click it to add time.")
+                Text("Off: the eye alone shows a session, open while one runs and closed when none does. Right-click it for the time left, to end the session or to add time.")
             }
             Toggle("Keep the screen on and unlocked", isOn: manager.binding(\.keepScreenAwake))
                 .onChange(of: manager.config.keepScreenAwake) { manager.syncScreenAwake() }
@@ -330,7 +352,7 @@ struct SettingsView: View {
     }
 
     /// What Settings calls each menu bar style.
-    static func styleName(_ style: Config.MenuBarMode) -> String {
+    nonisolated static func styleName(_ style: Config.MenuBarMode) -> String {
         switch style {
         case .pills: "Pills"
         case .compact: "Compact"
@@ -371,10 +393,12 @@ struct SettingsView: View {
 
     /// "30 minutes", "4 hours", "3 days", in the user's locale; tests pass
     /// an English one.
-    static func lengthLabel(_ seconds: TimeInterval, locale: Locale = .autoupdatingCurrent)
+    nonisolated static func lengthLabel(_ seconds: TimeInterval, locale: Locale = .autoupdatingCurrent)
         -> String
     {
-        Duration.seconds(seconds)
+        // A hand-edited config.json can hold a length no Duration can.
+        let shown = seconds.isFinite ? min(max(seconds, 0), 3650 * 86400) : 0
+        return Duration.seconds(shown)
             .formatted(.units(allowed: [.days, .hours, .minutes], width: .wide).locale(locale))
     }
 

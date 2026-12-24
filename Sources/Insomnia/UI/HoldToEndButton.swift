@@ -9,10 +9,15 @@ import SwiftUI
 /// dragging away, springs the ring back with no action, so a stray click
 /// while reaching for the menu bar clock, or on the way to another popover
 /// control, cannot kill a session.
+///
+/// With `endsOnClick` (Settings, "End a session with one click") letting go
+/// on the ring ends the session too. Dragging away first still cancels.
 struct HoldToEndButton: View {
     let reduceMotion: Bool
     var foreground: Color = .primary
     var isEnabled = true
+    /// A click ends the session, not only a completed hold.
+    var endsOnClick = false
     /// Native menu bar windows need AppKit to deliver the physical press.
     /// The original inline control keeps its existing SwiftUI gesture.
     var usesNativePointer = false
@@ -82,7 +87,15 @@ struct HoldToEndButton: View {
                 }
                 .onEnded { _ in
                     pressed = false
-                    if holding { release() }
+                    guard holding else { return }
+                    // A fast drag can be reported only by its release, so
+                    // the pointer is checked here as when the ring closes.
+                    if endsOnClick, isEnabled, pointerStayed() {
+                        holdTask?.cancel()
+                        fire()
+                    } else {
+                        release()
+                    }
                 },
             including: usesNativePointer ? .none : .all
         )
@@ -90,7 +103,7 @@ struct HoldToEndButton: View {
             if usesNativePointer {
                 StatusItemPressArea(
                     isEnabled: isEnabled, sessionActive: true,
-                    onTap: {}, onHold: { if isEnabled { fire() } },
+                    onTap: { if endsOnClick, isEnabled { fire() } }, onHold: { if isEnabled { fire() } },
                     onPressedChange: nativePressChanged,
                     isPressed: isPressed, pointer: pointer
                 )
@@ -98,9 +111,9 @@ struct HoldToEndButton: View {
                 .accessibilityHidden(true)
             }
         }
-        .help("Hold to end the session")
+        .help(endsOnClick ? "End the session" : "Hold to end the session")
         .accessibilityLabel("End session")
-        .accessibilityHint("Press and hold")
+        .accessibilityHint(endsOnClick ? "" : "Press and hold")
         .accessibilityAction { if isEnabled { action() } }
         .onChange(of: isEnabled) { _, enabled in
             if !enabled { cancelHold() }
@@ -142,13 +155,17 @@ struct HoldToEndButton: View {
             guard !Task.isCancelled, holding, isEnabled else { return }
             // The drags that cancel a hold arrive from a poll, so a slide made
             // after the last poll has not been reported yet: look for it.
-            let now = pointer()
-            guard isPressed(), hypot(now.x - startPointer.x, now.y - startPointer.y) <= cancelDistance else {
+            guard isPressed(), pointerStayed() else {
                 release()
                 return
             }
             fire()
         }
+    }
+
+    private func pointerStayed() -> Bool {
+        let now = pointer()
+        return hypot(now.x - startPointer.x, now.y - startPointer.y) <= cancelDistance
     }
 
     /// Released or dragged away before the ring closed: no action.
