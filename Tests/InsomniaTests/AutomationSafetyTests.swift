@@ -72,7 +72,8 @@ private final class GatedJoiner: HotspotJoining, @unchecked Sendable {
     private let lock = NSLock()
     private var _calls = 0
     var calls: Int { lock.withLock { _calls } }
-    func join(ssid: String, password: String, interfaceName: String) async throws -> Bool {
+    func attachedNetwork(interfaceName: String) async -> AttachedNetwork? { nil }
+    func join(ssid: String, password: String, interfaceName: String, replacing: AttachedNetwork?) async throws -> Bool {
         lock.withLock { _calls += 1 }
         await gate.wait()
         return true

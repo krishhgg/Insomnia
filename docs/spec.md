@@ -911,6 +911,20 @@ ends owe nothing.
   SSID) and is never placed in process arguments. Retry with backoff (5 s,
   10 s, 20 s, 30 s, then every 30 s) until the path is satisfied or the
   session ends.
+- A join must not undo the user's own choice of network. When the network
+  that went away was a phone's hotspot (`NWPath.isExpensive` on the last
+  satisfied Wi-Fi path), the first join waits 30 s instead of 5 s, since the
+  user is usually switching networks and a switch can take longer than 5 s.
+  Every attempt first asks which network Wi-Fi is attached to
+  (`CWInterface.interfaceMode()` is `.station`) and leaves it alone. Once
+  attempts have found the same network for 30 s with the path still
+  unsatisfied, such as one that never hands out an address, they may replace
+  that network. The attached network is read again between the scan and
+  `associate(to:password:)`, and any other network found then stops the
+  join. The mode needs no Location Services access. The network's name does:
+  without it, one network cannot be told from the next, and the 30 s run
+  from the first of them. An `associate(to:password:)` that has begun cannot
+  be recalled.
 - The Keychain item is created with an access list naming only the saving
   build (`SecAccessCreate` with the running code as the sole trusted
   application; under ad-hoc signing that is the build's cdhash). Reads run

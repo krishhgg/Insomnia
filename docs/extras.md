@@ -15,6 +15,12 @@ arguments. An iPhone names its hotspot with a typographic apostrophe
 (`Name’s iPhone`), and a Mac keyboard types a straight one; when the name as
 typed finds nothing, Insomnia looks for it with the other apostrophe too.
 
+To get off the hotspot, pick another network in the Wi-Fi menu. Insomnia
+waits 30 seconds after the Mac leaves a hotspot before it joins one again,
+instead of the usual 5, and it leaves a network you just picked alone while
+that network connects. If the network still has no connection after about a
+minute, Insomnia goes back to the hotspot.
+
 The Keychain item's access list names only the build of Insomnia that saved
 it, and Insomnia reads it with Keychain prompts switched off, so a join during
 an outage never raises a dialog. The installer signs each build ad hoc, which

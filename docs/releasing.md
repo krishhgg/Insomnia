@@ -375,6 +375,7 @@ Settings > General opens with the Menu bar picker: Pills (the default), Compact,
 ### Hotspot
 
 - Hotspot permission, association, cancellation, and reconnect
+- During a session, with the Mac on the iPhone's hotspot and the hotspot left on: pick a Wi-Fi network in the Wi-Fi menu, and the Mac stays on it. Then pick a network whose router has DHCP off: insomnia.log has "hotspot join held" at about 30, 35 and 45 s after "wifi path unsatisfied" and "joining hotspot" at about 65 s. Then turn off a working Wi-Fi network: "joining hotspot" follows after about 5 s
 - An iPhone hotspot named `Name’s iPhone` (U+2019), with the SSID typed in Settings with a straight apostrophe: the outage join finds it on the first attempt and insomnia.log has "found as" with the typographic name
 - Hotspot password after a reinstall: menu and Settings report it unreadable, no prompt during an outage, re-save replaces the item (prompt on Save allowed)
 - Settings location note matches what System Settings shows after the grant
