@@ -15,12 +15,27 @@ struct FailoverMachine: Sendable, Equatable {
 
     /// Seconds the path must stay unsatisfied before the first join.
     static let initialDelay: TimeInterval = 5
+    /// The same wait when the network that went away was a phone's
+    /// hotspot. The user is usually switching to another network then, and
+    /// a switch often takes longer than `initialDelay`: a join started in
+    /// the middle of it puts the Mac back on the hotspot.
+    static let hotspotExitDelay: TimeInterval = 30
+    /// How long the attempts leave alone a network that Wi-Fi is attached
+    /// to while the path stays unsatisfied, such as one still waiting for
+    /// an address. After that it counts as dead and a join may replace it.
+    static let attachedGrace: TimeInterval = 30
     /// Delays after each join attempt: 5, 10, 20, 30, 30, 30, ...
     static let backoff: [TimeInterval] = [5, 10, 20, 30]
 
     private(set) var outageStart: Date?
     private(set) var joins: Int = 0
     private(set) var nextAttemptAt: Date?
+    /// Whether the last satisfied path was a phone's hotspot.
+    private var onHotspot = false
+    /// The network the last attempt found Wi-Fi attached to, if any, and
+    /// when an attempt first found it so.
+    private var attached: AttachedNetwork?
+    private var attachedSince = Date.distantPast
 
     var inOutage: Bool { outageStart != nil }
 
@@ -30,13 +45,16 @@ struct FailoverMachine: Sendable, Equatable {
 
     mutating func pathUnsatisfied(at now: Date) -> [Output] {
         guard outageStart == nil else { return [] }
+        let delay = onHotspot ? Self.hotspotExitDelay : Self.initialDelay
         outageStart = now
+        attached = nil
         joins = 0
-        nextAttemptAt = now.addingTimeInterval(Self.initialDelay)
-        return [.scheduleRetry(after: Self.initialDelay)]
+        nextAttemptAt = now.addingTimeInterval(delay)
+        return [.scheduleRetry(after: delay)]
     }
 
-    mutating func pathSatisfied(at now: Date) -> [Output] {
+    mutating func pathSatisfied(at now: Date, onHotspot: Bool = false) -> [Output] {
+        self.onHotspot = onHotspot
         guard let start = outageStart else { return [] }
         outageStart = nil
         joins = 0
@@ -50,6 +68,17 @@ struct FailoverMachine: Sendable, Equatable {
         let delay = Self.delay(afterJoin: joins)
         nextAttemptAt = now.addingTimeInterval(delay)
         return [.joinHotspot, .scheduleRetry(after: delay)]
+    }
+
+    /// An attempt found Wi-Fi attached to `network`, or to none. Whether it
+    /// may join the hotspot: another network than last time starts the
+    /// grace over.
+    mutating func mayJoin(over network: AttachedNetwork?, at now: Date) -> Bool {
+        if network != attached {
+            attached = network
+            attachedSince = now
+        }
+        return network == nil || now.timeIntervalSince(attachedSince) >= Self.attachedGrace
     }
 
     /// One handoffs.log line per outage.
@@ -880,10 +909,13 @@ final class NetworkFailover {
         let id = ObjectIdentifier(m)
         m.pathUpdateHandler = { [weak self] path in
             let satisfied = path.status == .satisfied
+            // On Wi-Fi, macOS marks a phone's hotspot as expensive. Unlike
+            // the network's name, reading that needs no permission.
+            let onHotspot = path.isExpensive
             Task { @MainActor in
                 // An update queued before stop() must not revive the driver.
                 guard let self, let current = self.monitor, ObjectIdentifier(current) == id else { return }
-                self.handlePath(satisfied: satisfied)
+                self.handlePath(satisfied: satisfied, onHotspot: onHotspot)
             }
         }
         m.start(queue: .main)
@@ -948,14 +980,14 @@ final class NetworkFailover {
 
     /// What the NWPathMonitor calls. Internal so tests can exercise the
     /// driver-owned task without a monitor.
-    func handlePath(satisfied: Bool) {
-        track { [weak self] in await self?.process(satisfied: satisfied) }
+    func handlePath(satisfied: Bool, onHotspot: Bool = false) {
+        track { [weak self] in await self?.process(satisfied: satisfied, onHotspot: onHotspot) }
     }
 
     /// Feed one path update through the machine and apply its outputs.
     /// Public so tests can drive the driver without an NWPathMonitor.
-    func simulate(satisfied: Bool) async {
-        await process(satisfied: satisfied)
+    func simulate(satisfied: Bool, onHotspot: Bool = false) async {
+        await process(satisfied: satisfied, onHotspot: onHotspot)
     }
 
     /// Runs `operation` in a task that `stop()` cancels.
@@ -970,10 +1002,10 @@ final class NetworkFailover {
         return task
     }
 
-    private func process(satisfied: Bool) async {
+    private func process(satisfied: Bool, onHotspot: Bool) async {
         guard !Task.isCancelled else { return }
         let now = clock()
-        let outputs = satisfied ? machine.pathSatisfied(at: now) : machine.pathUnsatisfied(at: now)
+        let outputs = satisfied ? machine.pathSatisfied(at: now, onHotspot: onHotspot) : machine.pathUnsatisfied(at: now)
         if outputs.isEmpty { return }
         if !satisfied { Log.info("wifi path unsatisfied") }
         await apply(outputs)
@@ -1094,9 +1126,23 @@ final class NetworkFailover {
             report(.error(error.localizedDescription), for: ssid)
             return
         }
+        let attached = await hotspotJoiner.attachedNetwork(interfaceName: iface)
+        guard !Task.isCancelled, self.epoch == epoch, self.outage == outage else {
+            Log.info("hotspot join dropped: the outage ended")
+            return
+        }
+        guard machine.mayJoin(over: attached, at: clock()) else {
+            Log.info("hotspot join held: Wi-Fi is attached to a network")
+            return
+        }
         Log.info("joining hotspot \(ssid) on \(iface) (attempt \(machine.joins))")
         do {
-            let joined = try await hotspotJoiner.join(ssid: ssid, password: password, interfaceName: iface)
+            let joined = try await hotspotJoiner.join(
+                ssid: ssid,
+                password: password,
+                interfaceName: iface,
+                replacing: attached
+            )
             if !joined {
                 Log.error("CoreWLAN scan found no network for hotspot \(ssid); retrying with backoff")
             }

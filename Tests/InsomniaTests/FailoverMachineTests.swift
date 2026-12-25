@@ -6,15 +6,22 @@ final class RecordingHotspotJoiner: HotspotJoining, @unchecked Sendable {
         let ssid: String
         let password: String
         let interfaceName: String
+        var replacing: AttachedNetwork?
     }
 
     private let lock = NSLock()
     private var _calls: [Call] = []
     var result = true
+    /// The network Wi-Fi is attached to when an attempt asks.
+    var attached: AttachedNetwork?
     var calls: [Call] { lock.withLock { _calls } }
 
-    func join(ssid: String, password: String, interfaceName: String) async throws -> Bool {
-        lock.withLock { _calls.append(Call(ssid: ssid, password: password, interfaceName: interfaceName)) }
+    func attachedNetwork(interfaceName: String) async -> AttachedNetwork? { attached }
+
+    func join(ssid: String, password: String, interfaceName: String, replacing: AttachedNetwork?) async throws -> Bool {
+        lock.withLock {
+            _calls.append(Call(ssid: ssid, password: password, interfaceName: interfaceName, replacing: replacing))
+        }
         return result
     }
 }
@@ -111,6 +118,51 @@ final class FailoverMachineTests: XCTestCase {
     func testSatisfiedWithoutOutageIsIgnored() {
         var m = FailoverMachine()
         XCTAssertEqual(m.pathSatisfied(at: t0), [])
+    }
+
+    /// Leaving a phone's hotspot is usually the user picking another
+    /// network, and that switch can take longer than the 5 s a lost Wi-Fi
+    /// gets before the first join.
+    func testLeavingAHotspotWaitsLongerBeforeTheFirstJoin() {
+        var m = FailoverMachine()
+        XCTAssertEqual(m.pathSatisfied(at: t0, onHotspot: true), [])
+        XCTAssertEqual(m.pathUnsatisfied(at: t0), [.scheduleRetry(after: 30)])
+        XCTAssertEqual(m.timerFired(at: t0.addingTimeInterval(29.999)), [])
+        XCTAssertEqual(m.timerFired(at: t0.addingTimeInterval(30)), [.joinHotspot, .scheduleRetry(after: 5)])
+        // On the new network the usual 5 s apply again.
+        _ = m.pathSatisfied(at: t0.addingTimeInterval(31), onHotspot: false)
+        XCTAssertEqual(m.pathUnsatisfied(at: t0.addingTimeInterval(60)), [.scheduleRetry(after: 5)])
+    }
+
+    /// A network that never connects is left alone for the grace, then a
+    /// join may replace it, at every attempt from then on: a failed one
+    /// does not start the grace over.
+    func testANetworkThatNeverConnectsIsReplacedAfterTheGrace() {
+        var m = FailoverMachine()
+        let dead = AttachedNetwork(ssid: "Dead")
+        _ = m.pathUnsatisfied(at: t0)
+        XCTAssertTrue(m.mayJoin(over: nil, at: t0.addingTimeInterval(5)))
+        XCTAssertFalse(m.mayJoin(over: dead, at: t0.addingTimeInterval(10)))
+        XCTAssertFalse(m.mayJoin(over: dead, at: t0.addingTimeInterval(39)))
+        XCTAssertTrue(m.mayJoin(over: dead, at: t0.addingTimeInterval(40)))
+        XCTAssertTrue(m.mayJoin(over: dead, at: t0.addingTimeInterval(70)))
+    }
+
+    /// The user gives up on a network that never connects and picks a
+    /// second one: that one gets a grace of its own. So does a network
+    /// that comes back, and the first one of the next outage.
+    func testTheGraceStartsOverWithAnotherNetworkAndAnotherOutage() {
+        var m = FailoverMachine()
+        let first = AttachedNetwork(ssid: "First"), second = AttachedNetwork(ssid: "Second")
+        _ = m.pathUnsatisfied(at: t0)
+        XCTAssertFalse(m.mayJoin(over: first, at: t0.addingTimeInterval(5)))
+        XCTAssertFalse(m.mayJoin(over: second, at: t0.addingTimeInterval(40)))
+        XCTAssertTrue(m.mayJoin(over: second, at: t0.addingTimeInterval(70)))
+        XCTAssertTrue(m.mayJoin(over: nil, at: t0.addingTimeInterval(100)))
+        XCTAssertFalse(m.mayJoin(over: second, at: t0.addingTimeInterval(130)))
+        _ = m.pathSatisfied(at: t0.addingTimeInterval(140))
+        _ = m.pathUnsatisfied(at: t0.addingTimeInterval(400))
+        XCTAssertFalse(m.mayJoin(over: second, at: t0.addingTimeInterval(405)))
     }
 
     func testRecoveryBelowThresholdNoNudge() {
@@ -262,6 +314,61 @@ final class NetworkFailoverDriverTests: XCTestCase {
             [.init(ssid: "Phone", password: "top secret", interfaceName: "en0")]
         )
         XCTAssertNil(n.passwordReport?.problem)
+    }
+
+    private func driver(joiner: RecordingHotspotJoiner, clock: FakeClock) throws -> NetworkFailover {
+        let keychain = FakeKeychainStore()
+        try keychain.set(service: KeychainStore.service, account: "Phone", value: "top secret")
+        var config = Config()
+        config.hotspotSSID = "Phone"
+        return NetworkFailover(
+            paths: home.paths,
+            keychain: keychain,
+            hotspotJoiner: joiner,
+            notifier: RecordingNotifier(),
+            wifiInterface: "en0",
+            clock: { clock.now }
+        ) { [config] in config }
+    }
+
+    /// The user leaves the hotspot for a Wi-Fi network. The switch takes
+    /// longer than 5 s, and nothing joins the hotspot in the middle of it.
+    func testNoJoinStartsDuringASwitchAwayFromTheHotspot() async throws {
+        let joiner = RecordingHotspotJoiner()
+        let clock = FakeClock(Date(timeIntervalSince1970: 1_800_000_000))
+        let n = try driver(joiner: joiner, clock: clock)
+
+        await n.simulate(satisfied: true, onHotspot: true)
+        await n.simulate(satisfied: false)
+        clock.advance(29)
+        await n.fireTimer().value
+        XCTAssertEqual(joiner.calls, [])
+        clock.advance(1)
+        await n.fireTimer().value
+        XCTAssertEqual(joiner.calls.count, 1)
+        n.stop()
+    }
+
+    /// The user picks a Wi-Fi network while the driver is retrying. Wi-Fi
+    /// is attached but has no address yet, so the path is still down: the
+    /// attempts leave it alone, and take over only if it never connects.
+    func testAnAttachedNetworkIsLeftAloneUntilTheGraceEnds() async throws {
+        let joiner = RecordingHotspotJoiner()
+        joiner.attached = AttachedNetwork(ssid: "Cafe")
+        let clock = FakeClock(Date(timeIntervalSince1970: 1_800_000_000))
+        let n = try driver(joiner: joiner, clock: clock)
+
+        await n.simulate(satisfied: false)
+        for wait in [5.0, 5, 10] {
+            clock.advance(wait)
+            await n.fireTimer().value
+            XCTAssertEqual(joiner.calls, [])
+            XCTAssertNotNil(n.retryTimer, "a held join keeps retrying")
+        }
+        clock.advance(20)
+        await n.fireTimer().value
+        XCTAssertEqual(joiner.calls.map(\.replacing), [AttachedNetwork(ssid: "Cafe")])
+        n.stop()
     }
 
     /// A join whose keychain read waits behind a save in Settings (stuck
