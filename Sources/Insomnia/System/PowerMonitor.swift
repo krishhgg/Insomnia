@@ -161,6 +161,14 @@ final class PowerMonitor {
 
     // MARK: Reads
 
+    /// On a charger, at the charge limit too. A Mac with no battery is.
+    nonisolated static var isPluggedIn: Bool {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let type = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() as String?
+        else { return false }
+        return type == kIOPMACPowerKey
+    }
+
     nonisolated static func readBattery() -> (battery: BatteryStatus, charging: Bool) {
         var sources: [[String: Any]]?
         if let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),

@@ -8,6 +8,13 @@ import Observation
 @MainActor
 protocol StatusSource: AnyObject, Observable {
     var lidClosed: Bool { get }
+    /// The coding agents' lines (`AgentMonitor.lines`).
+    var agents: [StatusMenu.Item] { get }
+    /// The session is held for agents (`AgentAutopilot`): its end is a
+    /// renewed lease, not a time worth showing.
+    var sessionFollowsAgents: Bool { get }
+    /// What the popover's work window shows; nil without one.
+    var work: WorkFeed? { get }
     var batteryPercent: Int? { get }
     var isCharging: Bool { get }
     /// The thermal state, read again when the menu opens.
@@ -46,6 +53,9 @@ protocol StatusSource: AnyObject, Observable {
 }
 
 extension StatusSource {
+    var agents: [StatusMenu.Item] { [] }
+    var sessionFollowsAgents: Bool { false }
+    var work: WorkFeed? { nil }
     func batteryTimeRemaining() -> BatteryTimeRemaining? { nil }
     func instantThermalState() -> ProcessInfo.ThermalState { thermalState }
 }

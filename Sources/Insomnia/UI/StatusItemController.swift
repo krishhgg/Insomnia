@@ -563,7 +563,8 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             onTapCountdown: { [weak self] in self?.customExtend() },
             onHoldEnd: { [weak self] in self?.holdToEnd() },
             onWidthChange: { [weak self] w in self?.widthChanged(w) },
-            onActivateIcon: { [weak self] in self?.eyeActivated() }
+            onActivateIcon: { [weak self] in self?.eyeActivated() },
+            followsAgents: { [status] in status.sessionFollowsAgents }
         )
         let host = Self.makeHostingView(root)
         host.onRightMouseDown = { [weak self] event in self?.showMenu(event: event) }
@@ -1394,7 +1395,14 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
                 quit: { NSApplication.shared.terminate(nil) },
                 close: { [weak self] in self?.closePopover() }
             ),
-            now: { [clock] in clock() }
+            now: { [clock] in clock() },
+            work: status.work,
+            followsAgents: { [status] in status.sessionFollowsAgents },
+            jump: { [weak self] session in
+                // No focus back to the app before: another one comes forward.
+                self?.closePopover(returnFocus: false)
+                SessionJump.open(session)
+            }
         )
     }
 
@@ -1999,7 +2007,8 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             shownStartError: startError,
             commandRunning: manager.commandWarning,
             foreignSleep: manager.foreignSleepWarning,
-            outputsWaiting: manager.outputsWaitingForRestore
+            outputsWaiting: manager.outputsWaitingForRestore,
+            agents: status.work == nil ? status.agents : []
         )
     }
 
@@ -2111,7 +2120,8 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             foreignSleep: manager.foreignSleepWarning,
             outputsWaiting: manager.outputsWaitingForRestore,
             lidSimulationBuild: LidSimulationBuild.isCompiledIn,
-            remaining: inMenu ? manager.remainingText : nil
+            remaining: !inMenu ? nil : status.sessionFollowsAgents ? "until the work is done" : manager.remainingText,
+            agents: status.agents
         )
     }
 

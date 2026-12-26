@@ -19,12 +19,14 @@ enum EndReason: String, Sendable {
     /// may still have been applied, so the start is undone from the journal
     /// like an end rather than rolled back from memory.
     case startFailed
+    /// No coding agent works any more (`AgentAutopilot`).
+    case agentsDone
 
     /// The timer and floor-rule ends. With the lid closed they also ask
     /// macOS to sleep (`SessionManager.sleepClosedLidIfOwed`).
     var sleepsAClosedLid: Bool {
         switch self {
-        case .timer, .thermalCritical, .batteryFloor, .batteryUnreadable: true
+        case .timer, .thermalCritical, .batteryFloor, .batteryUnreadable, .agentsDone: true
         case .user, .quit, .backstop, .recoveryUnavailable, .startFailed: false
         }
     }
@@ -809,8 +811,23 @@ final class SessionManager {
     /// Whether the display is held awake right now.
     var screenAwakeHeld: Bool { screenAwake.isHeld }
 
+    /// Runs after `toggleFollowAgents`, so the change applies at once.
+    @ObservationIgnored var followAgentsChanged: (() -> Void)?
+
+    /// The Auto tick beside the duration fields.
+    func toggleFollowAgents() {
+        updateConfig { $0.followAgents.toggle() }
+        followAgentsChanged?()
+    }
+
+    /// An agent or a download runs and the lid is open: the display stays on
+    /// (`AgentAutopilot`, `Config.screenOnWhileWorking`).
+    @ObservationIgnored var workHoldsScreen = false {
+        didSet { if workHoldsScreen != oldValue { syncScreenAwake() } }
+    }
+
     /// Holds the display awake while a session is active with
-    /// `Config.keepScreenAwake` on and no end requested since it started,
+    /// `Config.keepScreenAwake` or `workHoldsScreen` on and no end requested since it started,
     /// and releases it otherwise. The hold times out at the session's
     /// deadline, so a hung process can't keep the screen unlocked past it,
     /// and each new deadline moves the timeout. Settings calls it when the
@@ -821,7 +838,7 @@ final class SessionManager {
     /// anything else in place. Once the hold matches again, that menu line
     /// goes if it is still the line shown; a newer failure stays.
     func syncScreenAwake() {
-        if isActive, config.keepScreenAwake, !endRequestedSinceStart, let endsAt = session?.endsAt {
+        if isActive, config.keepScreenAwake || workHoldsScreen, !endRequestedSinceStart, let endsAt = session?.endsAt {
             if screenAwake.hold(until: endsAt, now: clock()) {
                 clearScreenAwakeFailure()
             } else {
@@ -3885,6 +3902,7 @@ final class SessionManager {
     private func endBody(_ reason: EndReason, outputsWaiting: Bool) -> String {
         switch reason {
         case .timer: "Time is up. Sleep is back to normal."
+        case .agentsDone: "The work is done. Sleep is back to normal."
         case .user: "Ended by you. Sleep is back to normal."
         case .quit: "Insomnia quit. Sleep is back to normal."
         case .batteryFloor: "Battery fell below \(config.endFloor)%. Sleep is back to normal."

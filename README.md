@@ -140,7 +140,16 @@ file and explains how upgrades replace them.
    timer, the recovery agent, Quit, a battery or heat rule, recovery after
    a crash) makes no sound. Nothing plays while the displays sleep or the
    lid is closed, and `--session` commands make no sound.
-8. **From a script or an agent.** The app's binary drives the running app:
+8. **Auto.** Tick **Auto** next to the duration fields, or turn it on under
+   Automatic in Settings, and Insomnia starts a session by itself while
+   Claude Code, Codex or OpenCode works, a file downloads, a terminal
+   command is busy or an app you chose is open. The session ends a minute
+   after the last of them stops. A click on the eye in the Popover style
+   then shows what runs now, with a click on a row going to its terminal,
+   and how today's time was spent. After a lid close it shows what finished
+   meanwhile. It is off by default. [docs/auto.md](docs/auto.md) says what
+   counts as work and what is read.
+9. **From a script or an agent.** The app's binary drives the running app:
 
    ```bash
    INSOMNIA=~/Applications/Insomnia.app/Contents/MacOS/Insomnia
