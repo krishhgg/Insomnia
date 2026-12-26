@@ -311,15 +311,24 @@ fi
 
 # plutil -extract <key> raw prints the scalar; returns non-zero if missing.
 extract() { # file keypath
-  "$PLUTIL" -extract "$2" raw -o - "$1" 2>/dev/null
+  # macOS 15's plutil prints "Could not extract value" to stdout, not stderr,
+  # so its output counts only when it succeeds. The dot keeps the value's own
+  # trailing newlines.
+  local out
+  out="$("$PLUTIL" -extract "$2" raw -o - "$1" 2>/dev/null && printf .)" || return 1
+  printf '%s' "${out%.}"
 }
 extract_json() { # file keypath
-  "$PLUTIL" -extract "$2" json -o - "$1" 2>/dev/null
+  local out
+  out="$("$PLUTIL" -extract "$2" json -o - "$1" 2>/dev/null && printf .)" || return 1 # see extract
+  printf '%s' "${out%.}"
 }
 # Type name of a keypath (bool, integer, float, string, array, dictionary,
 # "(any)" for null); empty if the key is absent.
 type_of() { # file keypath
-  "$PLUTIL" -type "$2" -o - "$1" 2>/dev/null || true
+  local out
+  out="$("$PLUTIL" -type "$2" -o - "$1" 2>/dev/null)" || return 0 # see extract
+  printf '%s\n' "$out"
 }
 is_true() { # file key
   [[ "$(extract "$1" "$2" || true)" == "true" ]]
