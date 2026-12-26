@@ -41,8 +41,10 @@ final class MenuBarSpacingTests: XCTestCase {
         }
         let rowWidth = NSHostingView(rootView: row).fittingSize.width
         let expanded = measuredRoot(model, manager: manager)
-        // Main's 20-point eye, 7-point gap, and 6/8-point outside insets.
-        XCTAssertEqual(expanded.width - rowWidth, 41, accuracy: 0.001)
+        // Main's 20-point eye, 7-point gap, and 6/8-point outside insets, then
+        // the Auto tick after the same gap as the eye.
+        let auto = NSHostingView(rootView: AutoPill(isOn: false, toggle: {})).fittingSize.width
+        XCTAssertEqual(expanded.width - rowWidth, 41 + 7 + auto, accuracy: 0.001)
 
         model.input = DurationInput(days: 30, hours: 23, minutes: 59)
         XCTAssertEqual(measuredRoot(model, manager: manager).width, expanded.width, accuracy: 0.001,
