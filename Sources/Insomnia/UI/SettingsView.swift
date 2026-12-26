@@ -62,14 +62,19 @@ struct SettingsView: View {
     let loginItem: LoginItem
     /// The "Check for updates" button's one request and its report.
     let releases: ReleaseChecker
+    /// Nil in tests that need no agents.
+    var agents: AgentMonitor?
 
     @State private var editingApps = false
+    @State private var openCodeInstalled = false
+    @State private var openCodeError: String?
     @State private var editingHotspot = false
     @State private var minimalDuration = MinimalDurationSetting(seconds: Config().defaultPreset)
     @FocusState private var minimalDurationFocused: Bool
 
     var body: some View {
         Form {
+            codingAgentSection
             lidSection
             agentSection
             powerSection
@@ -86,6 +91,7 @@ struct SettingsView: View {
         // becomes active, for a window left open).
         .onAppear {
             loginItem.refresh()
+            openCodeInstalled = agents?.openCodePlugin.isInstalled ?? false
             minimalDuration = MinimalDurationSetting(seconds: manager.config.defaultPreset)
         }
         .sheet(isPresented: $editingApps) { AppsSheet(manager: manager) }
@@ -148,6 +154,95 @@ struct SettingsView: View {
             // (`SessionManager.floorInputsChanged`).
             Toggle("Turn on Low Power Mode", isOn: manager.binding(\.lowPowerOnLidClose))
         }
+    }
+
+    private var codingAgentSection: some View {
+        Section("Automatic") {
+            Toggle(isOn: followed(\.followAgents)) {
+                Text("Keep the Mac awake while an agent works")
+                Text("Starts by itself when Claude Code, Codex or OpenCode works, and lets the Mac sleep a minute after the last one is done. No time to set.")
+            }
+            Toggle(isOn: followed(\.followDownloads)) {
+                Text("Also while a file downloads")
+                Text("Browser downloads in the Downloads folder. macOS asks once for access to it.")
+            }
+            .disabled(!manager.config.followAgents)
+            Toggle(isOn: followed(\.followTerminal)) {
+                Text("Also while a terminal command runs")
+                Text("Such as npm install, brew or a build. One that does nothing for 3 minutes, such as an idle dev server, does not count.")
+            }
+            .disabled(!manager.config.followAgents)
+            LabeledContent {
+                Menu("Add App") {
+                    ForEach(RunningApps.candidates(excluding: manager.config.awakeApps), id: \.bundleID) { app in
+                        Button(app.name) { setAwake(app.bundleID, true) }
+                    }
+                }
+                .fixedSize()
+            } label: {
+                Text("Also while these apps are open")
+                Text("For a video export, a game or a presentation. The list offers the apps that run now.")
+            }
+            .disabled(!manager.config.followAgents)
+            ForEach(manager.config.awakeApps, id: \.self) { id in
+                HStack {
+                    Image(nsImage: RunningApps.icon(for: id)).resizable().frame(width: 18, height: 18)
+                    Text(RunningApps.displayName(for: id))
+                    Spacer()
+                    Button("Remove") { setAwake(id, false) }
+                }
+            }
+            Toggle(isOn: followed(\.screenOnPluggedIn)) {
+                Text("Plugged in: never turn the screen off")
+                Text("With the lid open, work or not. The Mac does not lock by itself then.")
+            }
+            .disabled(!manager.config.followAgents)
+            Toggle(isOn: followed(\.screenOnBattery)) {
+                Text("On battery: keep the screen on during work")
+                Text("Off: the screen turns off as usual and the Mac works on, which saves battery.")
+            }
+            .disabled(!manager.config.followAgents)
+            if let agents {
+                ForEach(Array(AgentMonitor.lines(agents.sessions).enumerated()), id: \.offset) { _, line in
+                    Text(line.title).font(.callout)
+                }
+                Toggle(isOn: Binding(get: { openCodeInstalled }, set: { setOpenCode($0, agents.openCodePlugin) })) {
+                    Text("Follow OpenCode")
+                    Text("Adds a small plugin at ~/.config/opencode/plugins/insomnia.js. Restart OpenCode after a change. Claude Code and Codex need nothing.")
+                }
+                if let openCodeError {
+                    Text(openCodeError).font(.caption).foregroundStyle(.red)
+                }
+            }
+        }
+    }
+
+    /// A switch whose change applies now, not at the next agent event.
+    private func followed(_ key: WritableKeyPath<Config, Bool>) -> Binding<Bool> {
+        Binding(
+            get: { manager.config[keyPath: key] },
+            set: { on in
+                manager.updateConfig { $0[keyPath: key] = on }
+                agents?.refresh()
+            })
+    }
+
+    private func setAwake(_ id: String, _ on: Bool) {
+        manager.updateConfig {
+            $0.awakeApps.removeAll { $0 == id }
+            if on { $0.awakeApps.append(id) }
+        }
+        agents?.refresh()
+    }
+
+    private func setOpenCode(_ on: Bool, _ plugin: OpenCodePlugin) {
+        do {
+            if on { try plugin.install() } else { try plugin.remove() }
+            openCodeError = nil
+        } catch {
+            openCodeError = "Could not change the plugin: \(error.localizedDescription)"
+        }
+        openCodeInstalled = plugin.isInstalled
     }
 
     private var agentSection: some View {

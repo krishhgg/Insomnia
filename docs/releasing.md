@@ -389,6 +389,14 @@ Settings > General opens with the Menu bar picker: Pills (the default), Compact,
 - Hotspot sheet while a save waits on a keychain dialog: Done is dimmed and Escape leaves the sheet open until the dialog is answered; a denied save shows its notice in the sheet, and Done works again
 - Hotspot sheet with many tmux panes: with 30 tmux targets in config.json and the tmux section open, the sheet ends inside the Settings window, Done stays on screen, and the form scrolls to the last target and the Add row
 
+### Auto
+
+- Agent: with Auto on and no session, give Claude Code a task. A session starts, SleepDisabled reads 1, and about 60 s after the answer ends the session ends with SleepDisabled 0
+- Lid: close the lid during that task for more than a minute, let it finish, and open the lid. With the lid still closed the Mac sleeps after the session ends; on opening, the Popover style shows what finished
+- Terminal: `curl` a large file in Terminal. It counts within about 13 s, and a click on its row in the popover selects its tab
+- Manual end: end an automatic session while the agent still works. No new one starts until that work has stopped
+- Screen: with "Plugged in: never turn the screen off" on, the display stays on past its sleep time on power and turns off on battery
+
 ### Install, upgrade and uninstall
 
 - Install/upgrade/uninstall with recoverable failure conditions

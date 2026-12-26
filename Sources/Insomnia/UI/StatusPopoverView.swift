@@ -27,7 +27,7 @@ struct StatusPopoverView: View {
         var close: () -> Void = {}
     }
 
-    static let width: CGFloat = 300
+    static let width: CGFloat = 340
     /// A chip cell is at least this wide; wider labels widen their cell.
     static let chipMinWidth: CGFloat = 52
     /// The extend chips shown while a session runs.
@@ -44,6 +44,9 @@ struct StatusPopoverView: View {
     /// How tall the part above the footer may grow before it scrolls; nil
     /// reads it from the screen. Tests set it.
     var maxScrollHeight: CGFloat?
+    var work: WorkFeed?
+    var followsAgents: () -> Bool = { false }
+    var jump: (AgentSession) -> Void = { _ in }
 
     @FocusState private var focused: DurationInput.Field?
     /// Error rows the user clicked open to read in full, by their text.
@@ -66,6 +69,11 @@ struct StatusPopoverView: View {
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: DesignTokens.Space.l) {
                         header
+                        if let work, manager.config.followAgents {
+                            WorkPanel(
+                                sessions: work.monitor.sessions, today: work.log.today, recap: work.log.recap,
+                                dismissRecap: { work.log.recap = nil }, open: jump, live: model.popoverShown)
+                        }
                         Divider()
                         durationSection
                         if let error = model.startError {
@@ -130,7 +138,7 @@ struct StatusPopoverView: View {
             EyeMarkView(isRunning: manager.isActive || starting, reduceMotion: reduceMotion)
                 .frame(width: 20, height: 20)
                 .accessibilityHidden(true)
-            Text(Self.headerText(
+            Text(followsAgents() && !ending ? "Awake until the work is done" : Self.headerText(
                 phase: model.phase,
                 ending: ending,
                 session: manager.session,
@@ -139,6 +147,8 @@ struct StatusPopoverView: View {
             ))
             .font(.headline)
             .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            AutoPill(isOn: manager.config.followAgents, toggle: manager.toggleFollowAgents)
         }
     }
 

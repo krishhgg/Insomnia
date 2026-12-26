@@ -192,6 +192,7 @@ struct CompactMenuView: View {
                     model.focusRequest += 1
                 }
             )
+            AutoPill(isOn: manager.config.followAgents, toggle: manager.toggleFollowAgents)
         }
     }
 }

@@ -29,6 +29,8 @@ struct StatusRootView: View {
     /// VoiceOver's press on the eye in Pills and Compact, which has no
     /// mouse click. Nil sends it to `onTapIcon`.
     var onActivateIcon: (() -> Void)? = nil
+    /// The session lasts as long as the agents work, so no time is shown.
+    var followsAgents: () -> Bool = { false }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotionEnv
 
@@ -47,7 +49,7 @@ struct StatusRootView: View {
     /// nor the end ring beside it: the eye alone says a session is running,
     /// and the time left and End session are in the right-click menu.
     private var showsCountdown: Bool {
-        manager.config.showMenuBarCountdown && (model.phase == .starting || showsRunningControls)
+        manager.config.showMenuBarCountdown && !followsAgents() && (model.phase == .starting || showsRunningControls)
     }
     /// The eye opens the moment Enter starts a session, not when the manager
     /// confirms it: the blink is the first thing that answers the keystroke.
@@ -110,6 +112,12 @@ struct StatusRootView: View {
             // `.animation(_:value:)` on this container did not reach it.
             if !compact && !minimal && model.slotsPresent {
                 DurationPillsView(model: model, reduceMotion: reduceMotion, onTap: onTapPill)
+                // In last and out first, with the last field.
+                let autoShown = model.visiblePills == DurationInput.Field.allCases.count
+                AutoPill(isOn: manager.config.followAgents, toggle: manager.toggleFollowAgents)
+                    .opacity(autoShown ? 1 : 0)
+                    .allowsHitTesting(autoShown)
+                    .accessibilityHidden(!autoShown)
                 if let error = model.startError {
                     startError(error)
                         .opacity(model.startErrorShown ? 1 : 0)
@@ -260,7 +268,7 @@ struct StatusRootView: View {
     /// otherwise the eye's state.
     private var eyeAccessibilityValue: String {
         let time = Self.eyeAccessibilityValue(
-            showsCountdown: !compact && manager.config.showMenuBarCountdown,
+            showsCountdown: !compact && manager.config.showMenuBarCountdown && !followsAgents(),
             running: isRunning,
             style: manager.config.countdownStyle,
             remaining: manager.remainingText,

@@ -6,11 +6,15 @@ import Observation
 @Observable
 final class LiveStatusSource: StatusSource {
     @ObservationIgnored private let services: AppServices
+    @ObservationIgnored var work: WorkFeed?
+    @ObservationIgnored var autopilot: AgentAutopilot?
 
     init(services: AppServices) {
         self.services = services
     }
 
+    var agents: [StatusMenu.Item] { AgentMonitor.lines(work?.monitor.sessions ?? []) }
+    var sessionFollowsAgents: Bool { autopilot?.ownsSession ?? false }
     var lidClosed: Bool { services.status.lidClosed }
     var batteryPercent: Int? { services.status.batteryPercent }
     var isCharging: Bool { services.status.isCharging }
@@ -33,6 +37,7 @@ final class LiveStatusSource: StatusSource {
     }
 
     func refreshInstant() {
+        work?.monitor.refresh()
         services.refreshInstant()
     }
 
