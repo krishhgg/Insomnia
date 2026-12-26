@@ -54,6 +54,13 @@ OSASCRIPT=/usr/bin/osascript
 LAUNCHCTL=/bin/launchctl
 SUDO=/usr/bin/sudo
 PLUTIL=/usr/bin/plutil
+# A plist value, or nothing without one. macOS 15's plutil prints "Could not
+# extract value" to stdout, so its output counts only when it succeeds.
+plist_raw() { # keypath file
+  local out
+  out="$("$PLUTIL" -extract "$1" raw -o - "$2" 2>/dev/null)" || return 0
+  printf '%s\n' "$out"
+}
 CODESIGN=/usr/bin/codesign
 CSRUTIL=/usr/bin/csrutil
 BASE64=/usr/bin/base64
@@ -388,12 +395,12 @@ if [[ -n "$PREBUILT" ]]; then
     echo "Check the zip against SHA256SUMS and 'gh attestation verify' (README, Install) and download it again." >&2
     exit 1
   fi
-  PREBUILT_ID="$("$PLUTIL" -extract CFBundleIdentifier raw -o - "$INFO_PLIST" 2>/dev/null || true)"
+  PREBUILT_ID="$(plist_raw CFBundleIdentifier "$INFO_PLIST")"
   if [[ "$PREBUILT_ID" != "$BUNDLE_ID" ]]; then
     echo "$PREBUILT has bundle identifier '${PREBUILT_ID:-<none>}', not $BUNDLE_ID. Nothing was changed." >&2
     exit 1
   fi
-  PREBUILT_VERSION="$("$PLUTIL" -extract CFBundleShortVersionString raw -o - "$INFO_PLIST" 2>/dev/null || true)"
+  PREBUILT_VERSION="$(plist_raw CFBundleShortVersionString "$INFO_PLIST")"
   if [[ ! "$PREBUILT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     echo "$PREBUILT has no usable CFBundleShortVersionString ('${PREBUILT_VERSION:-<none>}'). Nothing was changed." >&2
     exit 1
@@ -678,10 +685,10 @@ done
 # it is not known which of the two it pins.
 plist_pins_previous() {
   local pinned rc
-  if [[ "$("$PLUTIL" -extract ProgramArguments.1 raw -o - "$PLIST" 2>/dev/null || true)" == --backstop ]]; then
-    pinned="$("$PLUTIL" -extract ProgramArguments.2 raw -o - "$PLIST" 2>/dev/null || true)"
+  if [[ "$(plist_raw ProgramArguments.1 "$PLIST")" == --backstop ]]; then
+    pinned="$(plist_raw ProgramArguments.2 "$PLIST")"
   else
-    pinned="$("$PLUTIL" -extract ProgramArguments.4 raw -o - "$PLIST" 2>/dev/null || true)"
+    pinned="$(plist_raw ProgramArguments.4 "$PLIST")"
   fi
   [[ -n "$pinned" ]] || return 1
   rc=0
@@ -937,8 +944,8 @@ launch_hashes() {
   done
 }
 LAUNCH_HASHES="$(launch_hashes)" || LAUNCH_HASHES=""
-NATIVE_BACKSTOP="$("$PLUTIL" -extract InsomniaBackstopCommand raw -o - "$NEW_APP/Contents/Info.plist" 2>/dev/null || true)"
-EXECUTABLE_NAME="$("$PLUTIL" -extract CFBundleExecutable raw -o - "$NEW_APP/Contents/Info.plist" 2>/dev/null || true)"
+NATIVE_BACKSTOP="$(plist_raw InsomniaBackstopCommand "$NEW_APP/Contents/Info.plist")"
+EXECUTABLE_NAME="$(plist_raw CFBundleExecutable "$NEW_APP/Contents/Info.plist")"
 AGENT_EXECUTABLE=""
 case "$EXECUTABLE_NAME" in
   ""|.|..|*/*) ;;

@@ -226,13 +226,22 @@ case "$APP_SUPPORT" in /*) ;; *) echo "refusing: app support path is not absolut
 [[ "$(basename "$APP")" == "Insomnia.app" ]] || { echo "refusing: $APP is not an Insomnia.app bundle path" >&2; exit 1; }
 
 extract() { # file keypath (raw scalar; non-zero if missing)
-  "$PLUTIL" -extract "$2" raw -o - "$1" 2>/dev/null
+  # macOS 15's plutil prints "Could not extract value" to stdout, not stderr,
+  # so its output counts only when it succeeds. The dot keeps the value's own
+  # trailing newlines.
+  local out
+  out="$("$PLUTIL" -extract "$2" raw -o - "$1" 2>/dev/null && printf .)" || return 1
+  printf '%s' "${out%.}"
 }
 extract_json() { # file keypath
-  "$PLUTIL" -extract "$2" json -o - "$1" 2>/dev/null
+  local out
+  out="$("$PLUTIL" -extract "$2" json -o - "$1" 2>/dev/null && printf .)" || return 1 # see extract
+  printf '%s' "${out%.}"
 }
 type_of() { # file keypath -> bool|integer|float|string|array|dictionary|(any); empty if absent
-  "$PLUTIL" -type "$2" -o - "$1" 2>/dev/null || true
+  local out
+  out="$("$PLUTIL" -type "$2" -o - "$1" 2>/dev/null)" || return 0 # see extract
+  printf '%s\n' "$out"
 }
 
 # Prints one line per way the app's records about a kept display entry would

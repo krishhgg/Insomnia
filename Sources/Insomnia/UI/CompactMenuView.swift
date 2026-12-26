@@ -192,6 +192,7 @@ struct CompactMenuView: View {
                     model.focusRequest += 1
                 }
             )
+            AutoPill(isOn: manager.config.followAgents, toggle: manager.toggleFollowAgents)
         }
     }
 }
@@ -236,6 +237,23 @@ private struct CompactContentSize: ViewModifier {
             }
             .frame(width: fittedSize?.width, height: fittedSize?.height)
             .clipped()
-            .windowResizeAnchor(nil)
+            .noWindowResizeAnchor()
+    }
+}
+
+private extension View {
+    /// `windowResizeAnchor` exists from macOS 26, and only its SDK declares
+    /// it. On macOS 15 the window keeps the system's default resize anchor.
+    @ViewBuilder
+    func noWindowResizeAnchor() -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            windowResizeAnchor(nil)
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
     }
 }

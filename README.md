@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/License-MIT-536D78?style=flat-square"></a>
-  <img alt="macOS 26 or later" src="https://img.shields.io/badge/macOS-26%2B-303336?style=flat-square">
+  <img alt="macOS 15 or later" src="https://img.shields.io/badge/macOS-15%2B-303336?style=flat-square">
   <img alt="Experimental source build" src="https://img.shields.io/badge/Status-experimental-536D78?style=flat-square">
 </p>
 
@@ -41,7 +41,7 @@
 
 ## Install
 
-Requires macOS 26 or later on an Apple Silicon Mac.
+Requires macOS 15 or later on an Apple Silicon Mac.
 
 Paste this into your coding agent:
 
@@ -61,7 +61,7 @@ anything.
 
 ### Build from source
 
-Needs Xcode with Swift 6.2 or later. Replace `v<version>` with the latest
+Needs Xcode with Swift 6.1 or later. Replace `v<version>` with the latest
 stable tag, or a nightly tag for the newest code:
 
 ```bash
@@ -140,7 +140,16 @@ file and explains how upgrades replace them.
    timer, the recovery agent, Quit, a battery or heat rule, recovery after
    a crash) makes no sound. Nothing plays while the displays sleep or the
    lid is closed, and `--session` commands make no sound.
-8. **From a script or an agent.** The app's binary drives the running app:
+8. **Auto.** Tick **Auto** next to the duration fields, or turn it on under
+   Automatic in Settings, and Insomnia starts a session by itself while
+   Claude Code, Codex or OpenCode works, a file downloads, a terminal
+   command is busy or an app you chose is open. The session ends a minute
+   after the last of them stops. A click on the eye in the Popover style
+   then shows what runs now, with a click on a row going to its terminal,
+   and how today's time was spent. After a lid close it shows what finished
+   meanwhile. It is off by default. [docs/auto.md](docs/auto.md) says what
+   counts as work and what is read.
+9. **From a script or an agent.** The app's binary drives the running app:
 
    ```bash
    INSOMNIA=~/Applications/Insomnia.app/Contents/MacOS/Insomnia

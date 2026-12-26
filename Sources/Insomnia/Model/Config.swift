@@ -38,6 +38,21 @@ struct Config: Codable, Equatable, Sendable {
     /// ignores this. Off by default, and for a config.json without the key.
     var oneClickStart: Bool = false
 
+    // Coding agents
+    /// Start a session when a coding agent works and end it when every agent
+    /// is done (`AgentAutopilot`).
+    var followAgents: Bool = false
+    /// Count a browser download as work too.
+    var followDownloads: Bool = true
+    /// Count a busy command in a terminal as work too.
+    var followTerminal: Bool = true
+    /// Bundle IDs of apps that count as work for as long as they are open.
+    var awakeApps: [String] = []
+    /// On battery with the lid open, also hold the display on during work.
+    var screenOnBattery: Bool = false
+    /// Plugged in with the lid open, the display never turns off.
+    var screenOnPluggedIn: Bool = false
+
     // Session
     /// Preset durations in seconds, the choices for the default session
     /// length in Settings.
@@ -222,6 +237,12 @@ struct Config: Codable, Equatable, Sendable {
             menuBarMode = try legacy.decodeIfPresent(Bool.self, forKey: .compactMode) == true ? .compact : .pills
         }
         oneClickStart = try c.decodeIfPresent(Bool.self, forKey: .oneClickStart) ?? d.oneClickStart
+        followAgents = try c.decodeIfPresent(Bool.self, forKey: .followAgents) ?? d.followAgents
+        followDownloads = try c.decodeIfPresent(Bool.self, forKey: .followDownloads) ?? d.followDownloads
+        followTerminal = try c.decodeIfPresent(Bool.self, forKey: .followTerminal) ?? d.followTerminal
+        awakeApps = try c.decodeIfPresent([String].self, forKey: .awakeApps) ?? d.awakeApps
+        screenOnBattery = try c.decodeIfPresent(Bool.self, forKey: .screenOnBattery) ?? d.screenOnBattery
+        screenOnPluggedIn = try c.decodeIfPresent(Bool.self, forKey: .screenOnPluggedIn) ?? d.screenOnPluggedIn
         presets = try c.decodeIfPresent([TimeInterval].self, forKey: .presets) ?? d.presets
         defaultPreset = try c.decodeIfPresent(TimeInterval.self, forKey: .defaultPreset) ?? d.defaultPreset
         // A value this build does not know falls back to hours; it must not

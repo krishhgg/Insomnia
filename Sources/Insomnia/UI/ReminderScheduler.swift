@@ -63,7 +63,7 @@ final class ReminderScheduler {
         content.body = body
         content.sound = .default
         let request = UNNotificationRequest(identifier: "insomnia.reminder", content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request) { error in
+        UNUserNotificationCenter.current().add(request) { @Sendable error in
             if let error {
                 Log.error("reminder notification failed: \(error.localizedDescription)")
             }
@@ -73,7 +73,10 @@ final class ReminderScheduler {
     private func requestAuthorizationIfNeeded() {
         guard !authorizationRequested, Self.canNotify else { return }
         authorizationRequested = true
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, error in
+        // The center calls back off the main thread. Without @Sendable, a build
+        // against the macOS 15 SDK takes the closure as main-actor isolated and
+        // the callback traps.
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { @Sendable granted, error in
             if let error {
                 Log.error("notification authorization failed: \(error.localizedDescription)")
             } else if !granted {

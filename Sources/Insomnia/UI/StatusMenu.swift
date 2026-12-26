@@ -109,9 +109,12 @@ enum StatusMenu {
         foreignSleep: String? = nil,
         outputsWaiting: [SavedAudioOutput] = [],
         lidSimulationBuild: Bool = false,
-        remaining: String? = nil
+        remaining: String? = nil,
+        agents: [Item] = []
     ) -> [Item] {
-        var out: [Item] = []
+        var out: [Item] = agents
+        if !agents.isEmpty { out.append(Item(title: "", kind: .separator)) }
+        let agentRows = out.count
         if sessionActive, let remaining = present(remaining) {
             out.append(Item(title: remainingLine(remaining), kind: .info))
         }
@@ -163,7 +166,7 @@ enum StatusMenu {
             out.append(Item(title: "\u{26A0} \(SessionManager.stillMutedLine(waiting))", kind: .warning))
             out.append(Item(title: "Stop waiting for \(waiting.label)", kind: .stopWaitingForOutput(waiting)))
         }
-        if !out.isEmpty {
+        if out.count > agentRows {
             out.append(Item(title: "", kind: .separator))
         }
         if sessionActive {
@@ -203,9 +206,10 @@ enum StatusMenu {
         shownStartError: String? = nil,
         commandRunning: String? = nil,
         foreignSleep: String? = nil,
-        outputsWaiting: [SavedAudioOutput] = []
+        outputsWaiting: [SavedAudioOutput] = [],
+        agents: [Item] = []
     ) -> [Item] {
-        var out: [Item] = []
+        var out: [Item] = agents
         if let held = SleepHeldLine.warning(sessionActive: sessionActive, sleepHeld: sleepHeld) {
             out.append(Item(title: held, kind: .warning))
         }

@@ -33,6 +33,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var displaySleep: DisplaySleepObserver?
     private var timeChange: TimeChangeObserver?
     private let sessionCommands = SessionCommandWatcher()
+    private let agents: AgentMonitor
+    private let autopilot: AgentAutopilot
+    private let log: ActivityLog
+    private let pluggedInScreen = PluggedInScreen()
     private var terminating = false
 
     func openSettings() {
@@ -53,7 +57,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             status = PlaceholderStatus()
             locationPermission = LocationPermission()
         }
+        let agents = AgentMonitor.live(paths: manager.paths)
+        self.agents = agents
+        let log = ActivityLog(folder: manager.paths.appSupport.appendingPathComponent("activity", isDirectory: true))
+        self.log = log
+        autopilot = AgentAutopilot(
+            control: manager,
+            isEnabled: { manager.config.followAgents },
+            workingCount: { agents.working.count },
+            refresh: { agents.refresh() },
+            powerAllows: {
+                let (battery, charging) = PowerMonitor.readBattery()
+                guard !charging, case let .percent(level) = battery else { return true }
+                return level > manager.config.endFloor
+            },
+            marker: manager.paths.appSupport.appendingPathComponent("agent-session")
+        )
+        if let live = status as? LiveStatusSource {
+            live.work = WorkFeed(monitor: agents, log: log)
+            live.autopilot = autopilot
+        }
         super.init()
+        agents.config = { manager.config }
+        autopilot.wantsScreen = {
+            guard LidObserver.readLid() != .closed else { return false }
+            return PowerMonitor.isPluggedIn ? manager.config.screenOnPluggedIn : manager.config.screenOnBattery
+        }
+        // Lets go of the display before the lid actions ask it to sleep.
+        manager.services?.lidWillAct = { [weak self] in
+            self?.autopilot.syncScreen()
+            self?.lookAround()
+        }
+        manager.followAgentsChanged = { agents.refresh() }
+        agents.onRefresh = { [weak self, autopilot] in
+            self?.lookAround()
+            Task { @MainActor in await autopilot.evaluate() }
+        }
+    }
+
+    /// After every look at the agents: today's log, the lid and the charger.
+    private func lookAround() {
+        let (battery, _) = PowerMonitor.readBattery()
+        let plugged = PowerMonitor.isPluggedIn
+        let closed = LidObserver.readLid() == .closed
+        let level: Int? = if case let .percent(value) = battery { value } else { nil }
+        let config = manager.config
+        log.record(
+            config.followAgents ? agents.sessions : [], battery: level, charging: plugged, lidClosed: closed,
+            outage: manager.services?.status.lastGap)
+        pluggedInScreen.set(config.followAgents && config.screenOnPluggedIn && plugged && !closed)
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
@@ -82,13 +134,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Log.error("could not save config after the launch at login check: \(error.localizedDescription)")
             }
         }
-        let settings = SettingsWindow { [manager, secrets, locationPermission, loginItem, releases] in
+        let settings = SettingsWindow { [manager, secrets, locationPermission, loginItem, releases, agents] in
             SettingsView(
                 manager: manager,
                 secrets: secrets,
                 locationPermission: locationPermission,
                 loginItem: loginItem,
-                releases: releases
+                releases: releases,
+                agents: agents
             )
         }
         settingsWindow = settings
@@ -99,6 +152,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             secrets: secrets,
             playSessionSound: { SessionSounds.shared.play($0) }
         )
+        log.onRecap = { [weak self] in
+            // A moment for the display to come back.
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1.5))
+                self?.statusItem?.openPopover()
+            }
+        }
         displaySleep = DisplaySleepObserver { [manager] asleep in manager.displaysAsleepChanged(asleep) }
         timeChange = TimeChangeObserver { [manager] in manager.refreshCountdown() }
         sessionCommands.onRequest = { [manager] request in
@@ -110,6 +170,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // has adopted or cleared what it found, so no request is
             // answered against a session that is about to resume.
             sessionCommands.start(paths: manager.paths)
+            // After reconcile for the same reason.
+            agents.start()
         }
     }
 
@@ -128,6 +190,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// That lasts until macOS grants it or has refused it
     /// `SessionManager.closedLidSleepRefusalLimit` times.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        log.save()
         guard !terminating else { return .terminateCancel }
         terminating = true
         Task {

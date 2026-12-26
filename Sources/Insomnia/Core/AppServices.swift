@@ -77,6 +77,8 @@ final class AppServices {
     private static let sampleLeeway: DispatchTimeInterval = .seconds(5)
     private static let postOpenSampleDelay: Duration = .seconds(3)
 
+    /// Called at a lid event before anything is done for it.
+    var lidWillAct: (@MainActor () -> Void)?
     private weak var manager: SessionManager?
     private var lidActions: LidActions?
     private var floors: FloorRuleDriver?
@@ -404,6 +406,7 @@ final class AppServices {
     private func lidChanged(_ closed: Bool) {
         lastLidEvent = closed
         status.lidClosed = closed
+        lidWillAct?()
         guard let actions = lidActions else { return }
         // Numbered now, not when its turn comes: an open makes a close that
         // is still queued or waiting on a Docker probe stale at once.
