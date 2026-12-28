@@ -49,6 +49,9 @@ struct Config: Codable, Equatable, Sendable {
     /// How the Insomnia window looks. The menu bar item always follows the
     /// menu bar, which is light or dark with the wallpaper.
     var appearance: Appearance = .system
+    /// The sidebar's sun and moon switch plays `EclipseSoundCue`. Choosing an
+    /// appearance in Settings or the menu stays silent.
+    var appearanceSound: Bool = true
 
     enum Appearance: String, Codable, CaseIterable, Sendable {
         case system, light, dark
@@ -242,6 +245,7 @@ struct Config: Codable, Equatable, Sendable {
         eyeEndsSession = try c.decodeIfPresent(Bool.self, forKey: .eyeEndsSession) ?? d.eyeEndsSession
         globalShortcut = try c.decodeIfPresent(Bool.self, forKey: .globalShortcut) ?? d.globalShortcut
         // One this build does not know reads as following the Mac.
+        appearanceSound = try c.decodeIfPresent(Bool.self, forKey: .appearanceSound) ?? d.appearanceSound
         appearance = (try? c.decodeIfPresent(Appearance.self, forKey: .appearance)) ?? d.appearance
         presets = try c.decodeIfPresent([TimeInterval].self, forKey: .presets) ?? d.presets
         defaultPreset = try c.decodeIfPresent(TimeInterval.self, forKey: .defaultPreset) ?? d.defaultPreset

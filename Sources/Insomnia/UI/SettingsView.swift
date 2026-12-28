@@ -260,6 +260,7 @@ struct SettingsView: View {
                 ForEach(Config.Appearance.allCases, id: \.self) { Text($0.title).tag($0) }
             }
             .help("How this window looks. System follows your Mac.")
+            Toggle("Play a sound with the sun and moon switch", isOn: manager.binding(\.appearanceSound))
             Picker(selection: manager.binding(\.menuBarMode)) {
                 ForEach(Config.MenuBarMode.allCases, id: \.self) { style in
                     Text(Self.styleName(style)).tag(style)

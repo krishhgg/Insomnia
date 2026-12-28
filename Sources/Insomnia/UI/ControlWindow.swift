@@ -75,11 +75,12 @@ extension Config.Appearance {
         }
     }
 
-    var symbol: String {
+    /// Whether a window with this choice is dark; System reads the Mac's.
+    func isDark(in scheme: ColorScheme) -> Bool {
         switch self {
-        case .system: "circle.lefthalf.filled"
-        case .light: "sun.max"
-        case .dark: "moon"
+        case .system: scheme == .dark
+        case .light: false
+        case .dark: true
         }
     }
 }

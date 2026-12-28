@@ -89,6 +89,9 @@ struct ControlCenterView: View {
     @State private var confirmEnd = false
     @State private var network = DesktopNetworkState()
     @State private var notice: String?
+    @State private var eclipse: EclipseEvent?
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var seconds: TimeInterval? {
         guard let value = DurationParser.seconds(from: duration), value > 0,
@@ -125,6 +128,11 @@ struct ControlCenterView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(DesktopStyle.background)
+        .overlayPreferenceValue(EclipseAnchor.self) { anchor in
+            GeometryReader { proxy in
+                if let anchor { appearanceSwitch(at: proxy[anchor]) }
+            }
+        }
         .tint(DesktopStyle.accent)
         .onAppear {
             if !didLoad {
@@ -142,6 +150,48 @@ struct ControlCenterView: View {
         } message: {
             Text("Insomnia will restore the settings it changed and allow your Mac to sleep. Your AI apps will stay open.")
         }
+    }
+
+    /// The light and dark switch, and what a change plays across the window:
+    /// the old look fades out under the sparks, with the switch on top.
+    @ViewBuilder private func appearanceSwitch(at frame: CGRect) -> some View {
+        let isDark = manager.config.appearance.isDark(in: colorScheme)
+        ZStack(alignment: .topLeading) {
+            if let eclipse {
+                Group {
+                    if let before = eclipse.before { EclipseDusk(image: before, toDark: eclipse.toDark) }
+                    EclipseClock(duration: 2.5) { EclipseTwilight(time: $0) }
+                }.ignoresSafeArea().transition(.identity).id(eclipse.id)
+            }
+            EclipseToggle(isDark: isDark, prepare: { if manager.config.appearanceSound { EclipseSounds.shared.prepare() } }) {
+                setAppearance(dark: !isDark)
+            }
+                .help("Switch between light and dark. To follow your Mac, choose System in General.")
+                .offset(x: frame.minX, y: frame.minY)
+            if let eclipse {
+                let sun = CGPoint(x: frame.minX + EclipseGeometry.sunCenter.x, y: frame.minY + EclipseGeometry.sunCenter.y)
+                Group {
+                    EclipseClock(duration: EclipseMotion.sparksDuration(toDark: eclipse.toDark)) {
+                        if self.eclipse?.id == eclipse.id { self.eclipse = nil }
+                    } content: {
+                        EclipseSparks(time: $0, origin: CGPoint(x: EclipseSparks.side / 2, y: EclipseSparks.side / 2), inward: !eclipse.toDark)
+                    }
+                    .frame(width: EclipseSparks.side, height: EclipseSparks.side)
+                    .offset(x: sun.x - EclipseSparks.side / 2, y: sun.y - EclipseSparks.side / 2)
+                    if eclipse.toDark {
+                        EclipseClock(duration: 2.7) { EclipseFlare(time: $0) }
+                            .offset(x: frame.minX - EclipseFace.bleed.width, y: frame.minY - EclipseFace.bleed.height)
+                    }
+                }.transition(.identity).id(eclipse.id)
+            }
+        }
+    }
+
+    private func setAppearance(dark: Bool) {
+        if manager.config.appearanceSound { EclipseSounds.shared.play(dark ? .night : .day) }
+        eclipse = reduceMotion ? nil : EclipseEvent(
+            toDark: dark, before: NSApp.currentEvent?.window?.contentView?.picture(isDraft: eclipse != nil))
+        manager.updateConfig { $0.appearance = dark ? .dark : .light }
     }
 
     private var sidebar: some View {
@@ -180,12 +230,10 @@ struct ControlCenterView: View {
                 }.buttonStyle(.plain).padding(.bottom, 4)
             }
             Spacer(minLength: 24)
-            Picker("Appearance", selection: manager.binding(\.appearance)) {
-                ForEach(Config.Appearance.allCases, id: \.self) { choice in
-                    Image(systemName: choice.symbol).help(choice.title).accessibilityLabel(choice.title).tag(choice)
-                }
-            }
-            .pickerStyle(.segmented).labelsHidden().padding(.bottom, 12)
+            Color.clear
+                .frame(width: EclipseGeometry.size.width, height: EclipseGeometry.size.height)
+                .anchorPreference(key: EclipseAnchor.self, value: .bounds) { $0 }
+                .frame(maxWidth: .infinity).padding(.bottom, 18)
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 7) {
                     Circle().fill(manager.isActive ? DesktopStyle.green : Color.secondary).frame(width: 6, height: 6)

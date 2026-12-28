@@ -1379,6 +1379,8 @@ older build is tightened when the app reads it:
 - appearance (`appearance`): System, Light or Dark, default System, for the
   Dock window and its sheets. The menu bar item always follows the menu bar.
   A value this build does not know reads as System.
+- play a sound with the sidebar's sun and moon switch (`appearanceSound`),
+  default on. Made in memory with no sound file.
 - keep the screen on and unlocked on/off (default off; section 2)
 - play a sound when you start or end a session (`sessionSounds`), default
   off, also for a config.json without the key. Off, Insomnia generates,

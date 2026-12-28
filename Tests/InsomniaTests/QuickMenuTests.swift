@@ -103,6 +103,16 @@ final class QuickMenuTests: XCTestCase {
         XCTAssertEqual(Config.Appearance.dark.nsAppearance?.name, .darkAqua)
     }
 
+    /// The sidebar switch shows what the window looks like, also while it
+    /// follows the Mac.
+    func testTheSidebarSwitchReadsTheMacOnlyForSystem() {
+        for scheme in [ColorScheme.light, .dark] {
+            XCTAssertEqual(Config.Appearance.system.isDark(in: scheme), scheme == .dark)
+            XCTAssertFalse(Config.Appearance.light.isDark(in: scheme))
+            XCTAssertTrue(Config.Appearance.dark.isDark(in: scheme))
+        }
+    }
+
     /// The setting is watched from before the window exists, so a change
     /// reaches a window that is already open, every time.
     func testAnOpenWindowTakesANewAppearanceAtOnce() async throws {
