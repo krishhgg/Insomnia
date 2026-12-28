@@ -128,6 +128,14 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         }
     }
 
+    /// The keyboard shortcut from any app; see `shortcutPressed`.
+    private var shortcut: GlobalShortcut?
+    private var lastShortcut: TimeInterval = 0
+    /// When a click on the eye last started or ended a session, with
+    /// `eyeEndsSession` on, and how soon after it the next one counts.
+    private var lastToggle: TimeInterval = 0
+    var toggleGap: TimeInterval = 0.35
+
     private var keyMonitor: Any?
     private var localMouseMonitor: Any?
     private var globalMouseMonitor: Any?
@@ -212,6 +220,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         observeMinimalProgress()
         observeEnding()
         observePopoverPower()
+        observeShortcut()
         recheckHotspotPassword()
     }
 
@@ -812,6 +821,20 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     /// `modifiers` are the keys held for the click: Option keeps a
     /// one-click start from taking it.
     func iconTapped(modifiers: NSEvent.ModifierFlags = NSEvent.modifierFlags) {
+        if manager.config.eyeEndsSession, manager.config.menuBarMode == .pills || manager.config.menuBarMode == .compact {
+            // The second click of a double-click must not undo the first.
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - lastToggle > toggleGap else { return }
+            if eyeEnds(modifiers) {
+                lastToggle = now
+                model.iconBounce += 1
+                closeCompactDropdown()
+                if model.phase.isEntering, !model.pillsCollapsing { collapse() }
+                endPresentedSession()
+                return
+            }
+            if clickStartsASession(modifiers) { lastToggle = now }
+        }
         if manager.config.compactMode {
             guard button != nil else { return }
             if makeCompactDropdown().isShown {
@@ -853,6 +876,13 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         }
     }
 
+    /// Whether a click on the eye ends the session (Settings, "End a session
+    /// by clicking the eye"). A modifier key makes it an ordinary click.
+    private func eyeEnds(_ modifiers: NSEvent.ModifierFlags) -> Bool {
+        (manager.isActive || model.phase == .starting) && model.endIsEnabled(manager)
+            && modifiers.isDisjoint(with: [.option, .command, .control, .shift])
+    }
+
     /// Whether a click starts the default length (Settings, "Start a
     /// session with one click"). Only with the switch on, outside Minimal
     /// (whose click always adds the default length), without Option or
@@ -872,7 +902,11 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     /// a retry: a refused 30 days and 1 minute is retried as that, not as
     /// the 30 days the pills can show. False when nothing was asked for.
     private func startDefaultLength() -> Bool {
-        let duration = manager.config.defaultPreset
+        start(length: manager.config.defaultPreset)
+    }
+
+    @discardableResult
+    private func start(length duration: TimeInterval) -> Bool {
         guard Self.canRequest(duration) else { return false }
         keepForRetry(duration)
         // The pills open on a refusal with this length and keep the field
@@ -894,6 +928,83 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         compactModel.error = nil
         run(mode: .start, duration: duration, showsRefusal: true)
         return true
+    }
+
+    // MARK: Quick actions
+
+    /// Nothing is starting, being extended or ending, so a quick action may run.
+    private var takesQuickActions: Bool {
+        !sessionEndPending && !model.endUnderway(manager) && !compactModel.isBusy && model.phase != .starting
+    }
+
+    /// Add to the running session from the menu or a notification.
+    func addTime(_ duration: TimeInterval) {
+        guard takesQuickActions, manager.isActive, Self.canRequest(duration) else { return }
+        keepForRetry(duration)
+        model.startError = nil
+        run(mode: .extend, duration: duration)
+    }
+
+    func performQuickAction(_ action: QuickMenu.Action) {
+        switch action {
+        case let .start(duration):
+            guard takesQuickActions, !manager.isActive else { return }
+            start(length: duration)
+        case let .add(duration):
+            addTime(duration)
+        case let .until(date):
+            // Measured now: the menu may have been open for a while.
+            if let session = manager.session {
+                addTime(date.timeIntervalSince(session.endsAt))
+            } else if takesQuickActions {
+                start(length: date.timeIntervalSince(clock()).rounded(.up))
+            }
+        case .typeLength:
+            guard takesQuickActions else { return }
+            switch manager.config.menuBarMode {
+            case .pills: expand(mode: manager.isActive ? .extend : .start)
+            case .compact: showCompactDropdown()
+            case .popover: openPopover()
+            case .minimal: break
+            }
+        case .none:
+            break
+        case let .toggle(option):
+            manager.updateConfig { option.flip(&$0) }
+            // What Settings does beside the same switches.
+            if option == .keepScreenOn { manager.syncScreenAwake() }
+            if option == .showEndTime { manager.countdownStyleChanged() }
+        case let .appearance(appearance):
+            manager.updateConfig { $0.appearance = appearance }
+        case let .style(style):
+            manager.updateConfig { $0.menuBarMode = style }
+        }
+    }
+
+    /// Start the default length, or end the running session. A second press
+    /// right after the first is ignored: it is a slip, or the menu item with
+    /// the same keys has just done it.
+    private func shortcutPressed() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastShortcut > 0.5 else { return }
+        lastShortcut = now
+        if manager.isActive {
+            performMenuAction(.endSession)
+        } else {
+            performQuickAction(.start(manager.config.defaultPreset))
+        }
+    }
+
+    private func observeShortcut() {
+        let on = withObservationTracking {
+            manager.config.globalShortcut
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.observeShortcut() }
+        }
+        // Not outside the app's bundle: a test run must not take the keys.
+        guard Notifier.runningInsideAppBundle() else { return }
+        if shortcut == nil { shortcut = GlobalShortcut { [weak self] in self?.shortcutPressed() } }
+        shortcut?.setEnabled(on)
     }
 
     private func showCompactDropdown() {
@@ -2034,8 +2145,9 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         // moment at which they could be filled into a menu that is already up.
         // Kick that scan off anyway, for the next opening.
         refreshMenuStatus()
+        let (items, facts) = QuickMenu.withoutFacts(Self.menuItems(manager: manager, status: status))
         let menu = StatusMenu.menu(
-            Self.menuItems(manager: manager, status: status),
+            items,
             target: self,
             endSession: #selector(menuEndSession),
             settings: #selector(menuOpenSettings),
@@ -2043,10 +2155,40 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             relaunchBrowser: #selector(menuRelaunchBrowser(_:)),
             stopWaitingForOutput: #selector(menuStopWaitingForOutput(_:))
         )
-        // Pass the original event so AppKit chooses contextual-menu chrome
-        // and placement, including Control-click and mirrored menu bars.
-        // The status item stays free to handle its ordinary primary click.
-        NSMenu.popUpContextMenu(menu, with: event, for: button)
+        QuickMenu.insert(
+            session: QuickMenu.session(
+                endsAt: manager.session?.endsAt, config: manager.config, isEnabled: takesQuickActions, now: clock()),
+            options: QuickMenu.facts(facts) + QuickMenu.options(manager.config),
+            into: menu, items: items, shortcutOnEnd: manager.config.globalShortcut,
+            target: self, selector: #selector(menuQuickAction(_:))
+        )
+        // A contextual menu keeps its chrome and leaves the status item free
+        // for its ordinary primary click, but opens at the event's location.
+        // The event is moved to the icon's lower leading corner, so the menu
+        // opens beneath the icon rather than at the pointer.
+        NSMenu.popUpContextMenu(menu, with: Self.event(event, movedBeneath: button) ?? event, for: button)
+    }
+
+    @objc private func menuQuickAction(_ sender: NSMenuItem) {
+        guard let box = sender.representedObject as? QuickMenu.Box else { return }
+        performQuickAction(box.action)
+    }
+
+    static func event(_ event: NSEvent, movedBeneath view: NSView) -> NSEvent? {
+        guard let window = view.window else { return nil }
+        let frame = view.convert(view.bounds, to: nil)
+        let x = view.userInterfaceLayoutDirection == .rightToLeft ? frame.maxX : frame.minX
+        return NSEvent.mouseEvent(
+            with: event.type,
+            location: NSPoint(x: x, y: frame.minY),
+            modifierFlags: event.modifierFlags,
+            timestamp: event.timestamp,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: event.eventNumber,
+            clickCount: event.clickCount,
+            pressure: event.pressure
+        )
     }
 
     /// Refresh both menu presentations through the same path, including

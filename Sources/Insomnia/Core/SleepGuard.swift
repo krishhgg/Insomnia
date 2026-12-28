@@ -4,11 +4,19 @@ import Foundation
 /// sudoers-allowed pmset commands written by install.sh.
 protocol SleepGuarding: Sendable {
     func setSleepDisabled(_ disabled: Bool) async throws
+    /// `setSleepDisabled(true)` for a start: read back at once, so the
+    /// session can begin. Whoever puts the bit back later is caught by
+    /// `SessionManager.checkSleepHeld`, first run `settle` after a start.
+    func disableSleepForStart() async throws
     func isSleepDisabled() async throws -> Bool
     func setLowPowerMode(_ on: Bool) async throws
     /// Battery Low Power Mode as pmset reports it now. Throws when it cannot
     /// be read; callers must then not take ownership of the mode.
     func isLowPowerModeOn() async throws -> Bool
+}
+
+extension SleepGuarding {
+    func disableSleepForStart() async throws { try await setSleepDisabled(true) }
 }
 
 struct SleepGuardError: Error, LocalizedError, Sendable {
@@ -93,11 +101,26 @@ struct PmsetSleepGuard: SleepGuarding {
         try await sudoPmset(["-a", "disablesleep", disabled ? "1" : "0"])
         guard disabled else { return }
         try await settleWait(settleDelay)
+        try await requireSleepDisabled(settle: settleDelay)
+    }
+
+    func disableSleepForStart() async throws {
+        try await sudoPmset(["-a", "disablesleep", "1"])
+        // Normally the first read already sees it; a moment's grace in case
+        // powerd is slow to publish it.
+        for _ in 0..<10 {
+            if Self.readSleepDisabled(try await pmsetG()) == true { return }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try await requireSleepDisabled(settle: 0)
+    }
+
+    private func requireSleepDisabled(settle: TimeInterval) async throws {
         switch Self.readSleepDisabled(try await pmsetG()) {
         case true?:
             return
         case false?:
-            throw SleepDisableRevertedError(settle: settleDelay)
+            throw SleepDisableRevertedError(settle: settle)
         case nil:
             throw SleepGuardError(command: "pmset -g", status: 0, stderr: "no SleepDisabled line reading 0 or 1, so `pmset -a disablesleep 1` could not be read back")
         }

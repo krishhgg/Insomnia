@@ -52,7 +52,8 @@ struct StatusRootView: View {
     /// The eye opens the moment Enter starts a session, not when the manager
     /// confirms it: the blink is the first thing that answers the keystroke.
     /// A refused start closes it again with the pills coming back.
-    private var eyeOpen: Bool { isRunning || model.phase == .starting }
+    /// It closes as soon as an end is asked for, as it opens for a start.
+    private var eyeOpen: Bool { Self.eyeOpen(isRunning: isRunning, phase: model.phase) && !model.isEnding }
 
     /// The eye's size in the bar in Popover style, in points.
     static let eyeSize: CGFloat = 17
@@ -118,8 +119,10 @@ struct StatusRootView: View {
             } else if !compact && !minimal && showsCountdown {
                 SessionRunningControls(
                     text: countdownText, isStarting: model.phase == .starting,
-                    showEnd: showsRunningControls, reduceMotion: reduceMotion,
+                    // An eye that ends the session needs no ring beside it.
+                    showEnd: showsRunningControls && !manager.config.eyeEndsSession, reduceMotion: reduceMotion,
                     style: manager.config.countdownStyle,
+                    endsOnClick: manager.config.oneClickEnd,
                     isPressed: buttonIsDown, pointer: pointerLocation,
                     onTapCountdown: onTapCountdown, onHoldEnd: onHoldEnd
                 )
@@ -253,7 +256,15 @@ struct StatusRootView: View {
             .accessibilityLabel("Insomnia")
             .accessibilityAddTraits(.isButton)
             .accessibilityValue(eyeAccessibilityValue)
-            .help(compact ? "Open Insomnia" : "Insomnia")
+            .help(eyeHelp)
+    }
+
+    private var eyeHelp: String {
+        if manager.config.eyeEndsSession, isRunning || model.phase == .starting { return "Click to stop" }
+        if manager.config.oneClickStart, !isRunning {
+            return "Click to stay awake for \(SettingsView.lengthLabel(manager.config.defaultPreset))"
+        }
+        return compact ? "Open Insomnia" : "Insomnia"
     }
 
     /// The time left when the bar shows no countdown beside the eye,

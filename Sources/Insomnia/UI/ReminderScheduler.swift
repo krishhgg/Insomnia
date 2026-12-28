@@ -62,6 +62,7 @@ final class ReminderScheduler {
         content.title = "5 minutes left"
         content.body = body
         content.sound = .default
+        content.categoryIdentifier = ForegroundNotifications.endingCategory
         let request = UNNotificationRequest(identifier: "insomnia.reminder", content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request) { error in
             if let error {

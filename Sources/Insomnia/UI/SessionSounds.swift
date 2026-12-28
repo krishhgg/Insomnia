@@ -11,14 +11,24 @@ enum SessionSoundCue: CaseIterable {
         let count = Int(Double(sampleRate) * duration)
         let start = self == .activated ? 420.0 : 640.0
         let end = self == .activated ? 680.0 : 360.0
-        var pcm = Data(capacity: count * 2)
+        var samples: [Int16] = []
+        samples.reserveCapacity(count)
         for index in 0..<count {
             let t = Double(index) / Double(sampleRate)
             let phase = 2 * Double.pi * (start * t + (end - start) * t * t / (2 * duration))
             let envelope = pow(sin(Double.pi * Double(index) / Double(count - 1)), 2)
             let sample = (sin(phase) + 0.08 * sin(2 * phase)) * envelope * 0.38
-            pcm.appendLittleEndian(Int16(sample * Double(Int16.max)))
+            samples.append(Int16(sample * Double(Int16.max)))
         }
+        return WaveFile.data(samples: samples, sampleRate: sampleRate)
+    }
+}
+
+/// A mono 16-bit WAV file in memory.
+enum WaveFile {
+    static func data(samples: [Int16], sampleRate: Int) -> Data {
+        var pcm = Data(capacity: samples.count * 2)
+        for sample in samples { pcm.appendLittleEndian(sample) }
         var wav = Data("RIFF".utf8)
         wav.appendLittleEndian(UInt32(36 + pcm.count))
         wav.append(Data("WAVEfmt ".utf8))

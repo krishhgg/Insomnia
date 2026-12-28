@@ -304,8 +304,8 @@ final class UIStatusTests: XCTestCase {
     @MainActor
     func testTheBlinkIsSlowerThanTheBaseSpring() {
         XCTAssertGreaterThan(Motion.blinkResponse, Motion.baseResponse)
-        XCTAssertEqual(Motion.blink(opening: true, reduceMotion: false), .spring(response: 0.95, dampingFraction: 0.9))
-        XCTAssertEqual(Motion.blink(opening: false, reduceMotion: false), .spring(response: 0.8, dampingFraction: 0.95))
+        XCTAssertEqual(Motion.blink(opening: true, reduceMotion: false), .spring(response: 0.5, dampingFraction: 0.9))
+        XCTAssertEqual(Motion.blink(opening: false, reduceMotion: false), .spring(response: 0.4, dampingFraction: 0.95))
         XCTAssertEqual(Motion.blink(opening: true, reduceMotion: false), Motion.blink)
         XCTAssertNotEqual(Motion.blink, Motion.base)
         XCTAssertEqual(Motion.blink(opening: true, reduceMotion: true), .easeInOut(duration: 0.3))

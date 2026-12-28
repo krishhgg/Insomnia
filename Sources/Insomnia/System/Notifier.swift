@@ -87,7 +87,33 @@ final class ForegroundNotifications: NSObject, UNUserNotificationCenterDelegate,
     /// an app bundle, where the notification center is not available.
     static func install() {
         guard Notifier.runningInsideAppBundle() else { return }
-        UNUserNotificationCenter.current().delegate = shared
+        let center = UNUserNotificationCenter.current()
+        center.delegate = shared
+        center.setNotificationCategories([
+            UNNotificationCategory(
+                identifier: endingCategory,
+                actions: addTimeChoices.map { UNNotificationAction(identifier: $0.id, title: $0.title) },
+                intentIdentifiers: []),
+        ])
+    }
+
+    /// The "5 minutes left" reminder's category, with a button per length.
+    static let endingCategory = "insomnia.ending"
+    static let addTimeChoices: [(id: String, title: String, seconds: TimeInterval)] = [
+        ("insomnia.add.1800", "Add 30 minutes", 1800),
+        ("insomnia.add.3600", "Add 1 hour", 3600),
+        ("insomnia.add.7200", "Add 2 hours", 7200),
+    ]
+    /// Adds the length whose button was clicked. Set once, at launch.
+    @MainActor static var onAddTime: ((TimeInterval) -> Void)?
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse
+    ) async {
+        let id = response.actionIdentifier
+        guard let choice = Self.addTimeChoices.first(where: { $0.id == id }) else { return }
+        await MainActor.run { Self.onAddTime?(choice.seconds) }
     }
 
     func userNotificationCenter(

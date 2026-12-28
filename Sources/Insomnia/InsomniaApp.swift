@@ -3,7 +3,7 @@ import SwiftUI
 
 /// One AppKit status item hosts every presentation. Compact opens an
 /// arrowless panel with the shared controls; mode changes never remove or
-/// replace the status item. Settings uses the app-owned SettingsWindow.
+/// replace the status item. The Dock window (ControlWindow) holds Settings.
 struct InsomniaApp: App {
     @NSApplicationDelegateAdaptor private var delegate: AppDelegate
 
@@ -15,6 +15,10 @@ struct InsomniaApp: App {
             CommandGroup(replacing: .appSettings) {
                 Button("Settings\u{2026}") { delegate.openSettings() }
                     .keyboardShortcut(",", modifiers: .command)
+            }
+            CommandGroup(after: .windowArrangement) {
+                Button("Open Insomnia") { delegate.showControlWindow() }
+                    .keyboardShortcut("1", modifiers: .command)
             }
         }
     }
@@ -29,7 +33,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let loginItem = LoginItem()
     let releases = ReleaseChecker()
     private var statusItem: StatusItemController?
-    private var settingsWindow: SettingsWindow?
+    /// The Dock window, which holds every setting.
+    private var controlWindow: ControlWindow?
     private var displaySleep: DisplaySleepObserver?
     private var timeChange: TimeChangeObserver?
     private let sessionCommands = SessionCommandWatcher()
@@ -63,8 +68,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // No Dock icon even when run from `swift run` (the bundle has LSUIElement).
-        NSApp.setActivationPolicy(.accessory)
+        // A Dock icon beside the menu bar one: the window opens from it.
+        NSApp.setActivationPolicy(.regular)
         Log.info("launched, version \(AppBuild.current.label)")
         if LidSimulationBuild.isCompiledIn {
             Log.info(LidSimulationBuild.marker)
@@ -82,23 +87,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Log.error("could not save config after the launch at login check: \(error.localizedDescription)")
             }
         }
-        let settings = SettingsWindow { [manager, secrets, locationPermission, loginItem, releases] in
-            SettingsView(
+        let window = ControlWindow(manager: manager) { [manager, status, secrets, locationPermission, loginItem, releases] in
+            ControlCenterView(
                 manager: manager,
+                status: status,
                 secrets: secrets,
                 locationPermission: locationPermission,
                 loginItem: loginItem,
                 releases: releases
             )
         }
-        settingsWindow = settings
+        controlWindow = window
         statusItem = StatusItemController(
             manager: manager,
             status: status,
-            showSettings: { [weak settings] in settings?.show() },
+            showSettings: { [weak window] in window?.show() },
             secrets: secrets,
             playSessionSound: { SessionSounds.shared.play($0) }
         )
+        ForegroundNotifications.onAddTime = { [weak self] in self?.statusItem?.addTime($0) }
         displaySleep = DisplaySleepObserver { [manager] asleep in manager.displaysAsleepChanged(asleep) }
         timeChange = TimeChangeObserver { [manager] in manager.refreshCountdown() }
         sessionCommands.onRequest = { [manager] request in
@@ -110,7 +117,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // has adopted or cleared what it found, so no request is
             // answered against a session that is about to resume.
             sessionCommands.start(paths: manager.paths)
+            if !NSApp.isHidden { window.show() }
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        controlWindow?.show()
+        return true
+    }
+
+    func showControlWindow() {
+        controlWindow?.show()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
     }
 
     /// Quitting always ends the session (spec 1). Terminate is deferred until

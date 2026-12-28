@@ -160,10 +160,11 @@ struct StatusPopoverView: View {
                     HoldToEndButton(
                         reduceMotion: reduceMotion,
                         isEnabled: model.popoverShown && model.endIsEnabled(manager),
+                        endsOnClick: manager.config.oneClickEnd,
                         hoverFill: true,
                         action: actions.holdToEnd
                     )
-                    Text("Hold to end the session")
+                    Text(manager.config.oneClickEnd ? "End the session" : "Hold to end the session")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }

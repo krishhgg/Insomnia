@@ -41,13 +41,14 @@ final class HoldToEndEventTests: XCTestCase {
 
     @MainActor
     private func makeRig(
-        _ harness: Harness, osMajorVersion: Int = 27, mode: Config.MenuBarMode = .pills
+        _ harness: Harness, osMajorVersion: Int = 27, mode: Config.MenuBarMode = .pills, clickEnds: Bool = false
     ) async -> Rig {
         _ = NSApplication.shared
         let hits = Hits()
         let hardware = Hardware()
         let manager = harness.makeManager()
         manager.config.menuBarMode = mode
+        manager.config.oneClickEnd = clickEnds
         let model = MenuBarModel()
         await manager.start(duration: 3600)
         model.phase = .running
@@ -131,6 +132,36 @@ final class HoldToEndEventTests: XCTestCase {
         defer { rig.window.orderOut(nil) }
         await press(over: rig.cross, for: 0.1, rig)
         XCTAssertEqual(rig.hits.summary, "icon=0 countdown=0 hold=0")
+    }
+
+    @MainActor
+    func testWithOneClickEndAClickOnTheCrossEndsTheSessionOnce() async {
+        let harness = Harness()
+        defer { harness.home.destroy() }
+        for seconds in [0.02, 0.2, 0.9] {
+            let rig = await makeRig(harness, clickEnds: true)
+            defer { rig.window.orderOut(nil) }
+            await press(over: rig.cross, for: seconds, rig)
+            XCTAssertEqual(rig.hits.summary, "icon=0 countdown=0 hold=1", "held \(seconds) s")
+        }
+    }
+
+    /// The pointer leaves and the button comes up before any drag is seen,
+    /// or after the poll reported it: neither ends the session.
+    @MainActor
+    func testWithOneClickEndLettingGoAwayFromTheCrossEndsNothing() async {
+        let harness = Harness()
+        defer { harness.home.destroy() }
+        for pause in [0, 0.1] {
+            let rig = await makeRig(harness, clickEnds: true)
+            defer { rig.window.orderOut(nil) }
+            pressDown(over: rig.cross, rig)
+            try? await Task.sleep(for: .seconds(0.05))
+            rig.hardware.pointerX = rig.icon
+            try? await Task.sleep(for: .seconds(pause))
+            await letGo(rig)
+            XCTAssertEqual(rig.hits.summary, "icon=0 countdown=0 hold=0", "after \(pause) s away")
+        }
     }
 
     @MainActor
